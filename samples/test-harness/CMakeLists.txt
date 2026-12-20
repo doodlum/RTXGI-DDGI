@@ -532,6 +532,14 @@ endif() # VULKAN_ENABLE
 
 if(WIN32 AND MSVC)
 
+    # The conforming lambda processor: without it MSVC rejects TinyBVH's constexpr array bounds used inside
+    # lambdas (C2131 in tiny_bvh_base.h)
+    foreach(TH_TARGET TestHarness-D3D12 TestHarness-VK)
+        if(TARGET ${TH_TARGET})
+            target_compile_options(${TH_TARGET} PRIVATE /Zc:lambda)
+        endif()
+    endforeach()
+
     # Add VS filters
     source_group("Config" FILES ${SCENE_CONFIGS})
 

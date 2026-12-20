@@ -1042,6 +1042,21 @@ namespace Graphics
                 ranges.push_back(range);
             }
 
+        #if GFX_NVAPI
+            // NVAPI's fake UAV (SER), as one more range of the resource table rather than a root parameter of its
+            // own: the root signature is already at its 64 DWORD limit. Nothing is ever read through it, so it
+            // may alias the start of the table.
+            {
+                D3D12_DESCRIPTOR_RANGE range = {};
+                range.BaseShaderRegister = NV_SHADER_EXTN_SLOT;
+                range.NumDescriptors = 1;
+                range.RegisterSpace = NV_SHADER_EXTN_REGISTER_SPACE;
+                range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                range.OffsetInDescriptorsFromTableStart = 0;
+                ranges.push_back(range);
+            }
+        #endif
+
         #endif
 
             // Root Parameter 0: Global Root Constants (b0, space0)
@@ -1119,7 +1134,7 @@ namespace Graphics
                 rootParameters.push_back(param);
             }
 
-        #if GFX_NVAPI
+        #if GFX_NVAPI && RTXGI_BINDLESS_TYPE != RTXGI_BINDLESS_TYPE_RESOURCE_ARRAYS
             // Fake UAV for NVAPI
             D3D12_DESCRIPTOR_RANGE nvapiRange = {};
             nvapiRange.BaseShaderRegister = NV_SHADER_EXTN_SLOT;

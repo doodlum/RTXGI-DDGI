@@ -546,10 +546,27 @@ int Run(const std::vector<std::string>& arguments)
             frameWindowMs.push_back(std::chrono::duration<double, std::milli>(now - lastFrame).count());
             lastFrame = now;
         }
+        // GPU timestamp stats (the frame before this one's), summed over the 100-frame window for the log
+        static std::vector<double> gpuWindowSum;
+        static uint32_t gpuWindowCount = 0;
+        gpuWindowSum.resize(perf.gpuTimes.size(), 0.0);
+        for (size_t s = 0; s < perf.gpuTimes.size(); s++) gpuWindowSum[s] += perf.gpuTimes[s] ? perf.gpuTimes[s]->elapsed : 0.0;
+        gpuWindowCount++;
+
         // The frame time, in the log every 100 frames (the UI's average), for comparing runs without the window
         if (gfx.frameNumber % 100 == 0)
         {
             log << "\nFrame " << gfx.frameNumber << ": " << 1000.f / ImGui::GetIO().Framerate << " ms/frame";
+            log << ", GPU ms";
+            for (size_t s = 0; s < perf.gpuTimes.size(); s++)
+            {
+                if (!perf.gpuTimes[s]) continue;
+                std::string n = perf.gpuTimes[s]->name;
+                n.erase(0, n.find_first_not_of(' '));
+                log << " [" << n << "=" << gpuWindowSum[s] / (std::max)(gpuWindowCount, 1u) << "]";
+                gpuWindowSum[s] = 0.0;
+            }
+            gpuWindowCount = 0;
             if (gfx.softwareRT && gfx.softwareClusters)
             {
                 log << ", cluster LOD cut of " << gfxResources.swClusterLeaves << " clusters, " << gfxResources.swClusterFlatTris << " tris in " << gfxResources.swClusterCells.size() << " cells (last snapshot: " << gfxResources.swClusterCellsBuilt << " rebuilt, " << gfxResources.swClusterFlatMs << " ms)";

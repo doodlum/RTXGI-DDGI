@@ -9,6 +9,15 @@
 
 // TinyBVH first: its implementation should not see the Windows headers' macros.
 #if defined(_MSC_VER)
+// Under MSVC TinyBVH's thread pool includes windows.h from inside namespace tinybvh, which leaves GUID and
+// friends in that namespace and breaks every later Windows header. Include it here, at global scope, first.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #pragma warning(push, 0)
 #endif
 #define TINYBVH_IMPLEMENTATION
@@ -104,8 +113,7 @@ namespace Graphics
             srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            D3D12_RESOURCE_DESC bufferDesc;
-            buffer->GetDesc(&bufferDesc);
+            D3D12_RESOURCE_DESC bufferDesc = rtxgi::ResourceDesc(buffer);
             srvDesc.Buffer.NumElements = static_cast<UINT>(bufferDesc.Width / 4);
             srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             D3D12_CPU_DESCRIPTOR_HANDLE handle;
@@ -651,8 +659,8 @@ namespace Graphics
             // reach is the pieces' own, not minSize's, so coarser levels never chain separate plants together.
             auto diagonal2 = [](const float* b) { const float dx = b[3] - b[0], dy = b[4] - b[1], dz = b[5] - b[2]; return dx * dx + dy * dy + dz * dz; };
             auto reach = [&](UINT r) { return 0.5f * std::sqrt(diagonal2(&box[r * 6])); };
-            std::vector<UINT> small; // the roots of the small pieces
-            for (size_t v = 0; v < nv; v++) if (seen[v] && find(static_cast<UINT>(v)) == v && diagonal2(&box[v * 6]) < minSize * minSize) small.push_back(static_cast<UINT>(v));
+            std::vector<UINT> smallRoots; // the roots of the small pieces
+            for (size_t v = 0; v < nv; v++) if (seen[v] && find(static_cast<UINT>(v)) == v && diagonal2(&box[v * 6]) < minSize * minSize) smallRoots.push_back(static_cast<UINT>(v));
             std::vector<UINT> cluster(nv);
             for (size_t v = 0; v < nv; v++) cluster[v] = static_cast<UINT>(v);
             auto findCluster = [&](UINT x) { while (cluster[x] != x) { cluster[x] = cluster[cluster[x]]; x = cluster[x]; } return x; };
@@ -660,7 +668,7 @@ namespace Graphics
                 // A grid of minSize cells: each small piece is listed in the cells its box (grown by the margin) covers
                 std::unordered_map<uint64_t, std::vector<UINT>> cells;
                 auto key = [](int x, int y, int z) { return (static_cast<uint64_t>(x & 0x1FFFFF) << 42) | (static_cast<uint64_t>(y & 0x1FFFFF) << 21) | static_cast<uint64_t>(z & 0x1FFFFF); };
-                for (UINT r : small)
+                for (UINT r : smallRoots)
                 {
                     const float* b = &box[r * 6];
                     const float margin = reach(r);
@@ -684,14 +692,14 @@ namespace Graphics
             // Each cluster's bounds
             std::vector<float> clusterBox(nv * 6, 0.f);
             std::vector<uint8_t> clusterSeen(nv, 0);
-            for (UINT r : small)
+            for (UINT r : smallRoots)
             {
                 const UINT c = findCluster(r); const float* b = &box[r * 6]; float* cb = &clusterBox[c * 6];
                 if (!clusterSeen[c]) { clusterSeen[c] = 1; for (int a = 0; a < 6; a++) cb[a] = b[a]; }
                 for (int a = 0; a < 3; a++) { cb[a] = (std::min)(cb[a], b[a]); cb[3 + a] = (std::max)(cb[3 + a], b[3 + a]); }
             }
             std::vector<uint8_t> isSmall(nv, 0);
-            for (UINT r : small) isSmall[r] = 1;
+            for (UINT r : smallRoots) isSmall[r] = 1;
 
             size_t count = 0;
             for (size_t i = 0; i + 2 < ni; i += 3)
