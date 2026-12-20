@@ -45,7 +45,7 @@ compute shader instead of DXR.
 ```
 once per mesh (worker thread; cached on disk in a game)
   mesh ──> cluster LOD DAG (meshoptimizer clusterlod)
-       ──> per cluster triangle: baked albedo, alpha coverage, emissive, normals   (24 bytes)
+       ──> per cluster triangle: baked albedo, alpha coverage, emissive, normals   (32 bytes)
        ──> for meshes that can move: up to 12 BLASes over uniform cuts of the DAG, CWBVH8
 
 continuously (worker threads)
@@ -73,7 +73,7 @@ Done once per unique mesh. **[built]** for the build itself, which the harness r
    triangles, then repeatedly groups, simplifies and re-clusters them. Each cluster records the error of its
    own simplification and of its parent group, so any cut through the DAG chosen by an error threshold is
    watertight. Vertices are only removed, never moved, so every level indexes the mesh's original vertices.
-2. **Baked triangle attributes** (section 6): 24 bytes per cluster triangle, for all DAG levels.
+2. **Baked triangle attributes** (section 6): 32 bytes per cluster triangle, for all DAG levels.
 3. **Moving-instance BLASes.** Up to 12 CWBVH8 trees over uniform cuts of the DAG (error thresholds
    spaced geometrically from the finest level to the coarsest). Built only for a mesh that has at least one
    object flagged *may move* (section 4.2): for every such mesh of up to `clusterInstanceMaxClusters`
@@ -289,15 +289,16 @@ The stacks hold whole node groups (two words each), so node indices are full 32-
 **[integration]** The harness loads every mesh at start into one attribute buffer and one BLAS arena and
 never frees them. A game must instead:
 
-- allocate each mesh's baked attributes (24 bytes per cluster triangle, about 48 bytes per source triangle)
+- allocate each mesh's baked attributes (32 bytes per cluster triangle, about 64 bytes per source triangle)
   and BLASes from a free list when the mesh is first needed, and free them when no present object uses the
   mesh, with a delay so that walking back and forth does not thrash;
 - keep the cluster DAG (CPU side, for cut selection) under the same lifetime;
 - size the buffers for the worst loaded set. The kernel reads each kind of data from **one** buffer at a
   fixed register. D3D11 guarantees a resource of 128 MB and allows up to a quarter of dedicated video memory
   (capped at 2 GB) where the driver agrees. What 128 MB holds:
-  - **Baked attributes** (24 bytes per cluster triangle, about 48 per source triangle): 2.8 million source
-    triangles of unique loaded meshes.
+  - **Baked attributes** (32 bytes per cluster triangle, about 64 per source triangle): 2.0 million source
+    triangles of unique loaded meshes. (The harness keeps the bake's inputs, about 28 bytes per cluster
+    triangle, after the records in the same buffer; a game would bake from a temporary buffer.)
   - **The triangle buffer** is the tighter one. It holds, at 48 bytes a triangle, the cells' cuts *and*
     every moving-instance BLAS of every loaded mesh that may move. A mesh's 12 BLASes together hold up to
     about the DAG's triangle count, so about 96 bytes per source triangle: 128 MB is 1.4 million source
@@ -352,19 +353,35 @@ dependence on the harness. Verification status is in section 9.11.
 
 ## 6. Shading without textures
 
-Each cluster triangle has 24 bytes, baked once per mesh on the GPU by a compute pass that binds the mesh's
+Each cluster triangle has 32 bytes, baked once per mesh on the GPU by a compute pass that binds the mesh's
 textures the ordinary way: **[built]**
 
 | Bytes | Content |
 | --- | --- |
 | 0–11 | Three corners: albedo (8 bits a channel, square root encoded) and alpha coverage (8 bits) |
-| 12–15 | Emissive for the triangle: 9 bits a channel, shared 5 bit exponent |
-| 16–23 | Three corner normals, object space, octahedral 2 x 8 bits |
+| 12–23 | Three corners' emissive: 9 bits a channel, shared 5 bit exponent |
+| 24–31 | Three corner normals, object space, octahedral 2 x 8 bits (the mesh's vertex normals) |
 
-A corner's albedo is the average of an 8 x 8 grid of texture samples over the triangle, weighted by that
-corner's barycentric coordinate, taken at the mip whose texels match the grid spacing. A triangle from a
-coarse DAG level therefore carries the average of the texture area it spans. Coverage is the weighted share
-of samples that pass the material's alpha test.
+The values are **per shared vertex**, like vertex colours: every corner at the same position of the same
+material primitive at the same DAG level holds the same value, so a hit's albedo,
+coverage, emissive and normal blend across triangle edges without a step. Before this change each
+corner held an average over its own triangle only, and every triangle showed as a flat patch.
+
+A vertex's value is the texture projected onto its hat function: over every triangle around it, the
+integral of the barycentric that is 1 at the vertex times the texture, over the integral of that
+barycentric, by area. Each triangle is sampled on a grid as dense as the texture's texels over it (4 x 4 to
+32 x 32), the colour read at the mip whose texels match the grid spacing, so every texel counts. Albedo
+averages only the samples that pass the material's alpha test; coverage is the share that passes, the
+alpha read at mip 0. A vertex of a coarse DAG level therefore carries the average of the texture area its
+triangles span. One GPU thread per shared vertex; the CPU supplies each triangle's area and each vertex's
+list of corners. Colours do not cross materials or DAG levels (the key includes both). A vertex the mesh
+splits at a UV seam is still one point (the key is its position), so the seam shows no step; the normals
+stay the mesh's own, hard edges included.
+
+**Limit.** A vertex colour cannot hold detail finer than its triangles: a thin trim (the gold band on
+Sponza's curtains) spreads into a gradient as wide as the triangles at its edge. The probes see a
+surface's colour averaged over the area a ray footprint covers, so this matters less to GI than it shows
+in the albedo debug view.
 
 A hit is shaded as in the RTXGI sample: albedo and normal, direct light, the previous frame's probe
 irradiance for further bounces, and emissive.

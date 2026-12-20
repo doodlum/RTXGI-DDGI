@@ -355,7 +355,10 @@ int Run(const std::vector<std::string>& arguments)
                 Scenes::Camera& camera = scene.cameras[scene.activeCamera];
                 if (!haveBase) { baseX = camera.data.position.x; haveBase = true; }
                 static const char* amp = std::getenv("RTXGI_CAMERA_WALK_AMP"); // its half-length, default 6
-                camera.data.position.x = baseX + cameraJumpOffset + (amp ? static_cast<float>(std::atof(amp)) : 6.f) * std::sin(6.2831853f * gfx.frameNumber / std::atoi(walk));
+                camera.data.position.x = baseX + cameraJumpOffset + (amp ? static_cast<float>(std::atof(amp)) : 6.f) * std::sin(6.2831853f * gfx.frameCounter / std::atoi(walk));
+                // RTXGI_CAMERA_MOVE_RESET=1: the walk resets the frame number every frame, as camera input does (testing)
+                static const char* moveReset = std::getenv("RTXGI_CAMERA_MOVE_RESET");
+                if (moveReset && std::atoi(moveReset)) gfx.frameNumber = 1;
             }
         }
 
@@ -554,9 +557,9 @@ int Run(const std::vector<std::string>& arguments)
         gpuWindowCount++;
 
         // The frame time, in the log every 100 frames (the UI's average), for comparing runs without the window
-        if (gfx.frameNumber % 100 == 0)
+        if (gfx.frameCounter % 100 == 0)
         {
-            log << "\nFrame " << gfx.frameNumber << ": " << 1000.f / ImGui::GetIO().Framerate << " ms/frame";
+            log << "\nFrame " << gfx.frameCounter << ": " << 1000.f / ImGui::GetIO().Framerate << " ms/frame";
             log << ", GPU ms";
             for (size_t s = 0; s < perf.gpuTimes.size(); s++)
             {

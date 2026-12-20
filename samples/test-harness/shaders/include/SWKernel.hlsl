@@ -51,7 +51,7 @@ static uint g_SWKStatNodes = 0, g_SWKStatTris = 0, g_SWKStatEntries = 0, g_SWKSt
 #define SWK_RECORD_CULLED    2u
 #define SWK_RECORD_CELL      4u
 #define SWK_RECORD_STALE    8u // a cell: an instance in it is no longer as the cell holds it (check the live words)
-#define SWK_ATTR_BYTES       24u
+#define SWK_ATTR_BYTES       32u
 
 struct SWKHit
 {
@@ -295,17 +295,18 @@ struct SWKSurface
 SWKSurface SWKShade(SWKHit hit)
 {
     const uint a = hit.tri * SWK_ATTR_BYTES;
+    // Per vertex (ClusterBakeRGS.hlsl): albedo and coverage at the three corners, their emissive, their normals
     const uint4 w0 = SWK_ATTR4(a);
-    const uint2 w1 = SWK_ATTR2(a + 16u);
+    const uint4 w1 = SWK_ATTR4(a + 16u);
     const float3 b = float3(1.f - hit.bary.x - hit.bary.y, hit.bary.x, hit.bary.y);
-    const float3 c0 = float3(w0.x & 255u, (w0.x >> 8) & 255u, (w0.x >> 16) & 255u);
-    const float3 c1 = float3(w0.y & 255u, (w0.y >> 8) & 255u, (w0.y >> 16) & 255u);
-    const float3 c2 = float3(w0.z & 255u, (w0.z >> 8) & 255u, (w0.z >> 16) & 255u);
-    const float3 root = (c0 * b.x + c1 * b.y + c2 * b.z) * (1.f / 255.f); // square root encoded
+    // The albedo is stored square root encoded; it is blended linear, as vertex colours are
+    const float3 r0 = float3(w0.x & 255u, (w0.x >> 8) & 255u, (w0.x >> 16) & 255u) * (1.f / 255.f);
+    const float3 r1 = float3(w0.y & 255u, (w0.y >> 8) & 255u, (w0.y >> 16) & 255u) * (1.f / 255.f);
+    const float3 r2 = float3(w0.z & 255u, (w0.z >> 8) & 255u, (w0.z >> 16) & 255u) * (1.f / 255.f);
     SWKSurface surface;
-    surface.albedo = root * root;
-    surface.emissive = SWKUnpackEmissive(w0.w);
-    surface.normal = SWKOctDecode(w1.x & 0xFFFFu) * b.x + SWKOctDecode(w1.x >> 16) * b.y + SWKOctDecode(w1.y & 0xFFFFu) * b.z;
+    surface.albedo = r0 * r0 * b.x + r1 * r1 * b.y + r2 * r2 * b.z;
+    surface.emissive = SWKUnpackEmissive(w0.w) * b.x + SWKUnpackEmissive(w1.x) * b.y + SWKUnpackEmissive(w1.y) * b.z;
+    surface.normal = SWKOctDecode(w1.z & 0xFFFFu) * b.x + SWKOctDecode(w1.z >> 16) * b.y + SWKOctDecode(w1.w & 0xFFFFu) * b.z;
     return surface;
 }
 

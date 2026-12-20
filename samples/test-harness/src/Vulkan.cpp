@@ -3407,6 +3407,7 @@ namespace Graphics
             }
 
             vk.frameNumber++;
+            vk.frameCounter++;
             vk.frameIndex = (vk.frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
 
             return true;

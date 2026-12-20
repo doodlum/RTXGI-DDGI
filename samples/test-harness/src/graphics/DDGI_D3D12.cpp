@@ -149,7 +149,7 @@ namespace Graphics
             void ScheduleProbes(Globals& d3d, Resources& resources, const Configs::Config& config)
             {
                 const UINT numVolumes = static_cast<UINT>(resources.volumes.size());
-                const uint64_t frame = d3d.frameNumber;
+                const uint64_t frame = d3d.frameCounter; // (frameNumber restarts when the camera moves)
 
                 // The volumes, biggest first (cascades are finest first)
                 std::vector<UINT> order(numVolumes);
@@ -1710,7 +1710,7 @@ namespace Graphics
                             volume->SetScrollAnchor({ anchor.x, anchor.y, anchor.z });
                             // (a teleport: all the way at once. Every probe is cleared and starts again, below.)
                             if (d3dResources.swClusterJumped) volume->SetProbeScrollSnap();
-                            if (config.ddgi.cascadeTimeSliced && !config.ddgi.acProbeUpdates && (d3d.frameNumber % numCascades) != volumeIndex) continue;
+                            if (config.ddgi.cascadeTimeSliced && !config.ddgi.acProbeUpdates && (d3d.frameCounter % numCascades) != volumeIndex) continue;
                         }
 
                         // If the scene's lights, skylight, or geometry have changed *or* the volume moves *or* the probes are reset, reset the variability

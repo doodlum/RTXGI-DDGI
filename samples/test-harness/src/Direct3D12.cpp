@@ -2731,7 +2731,7 @@ namespace Graphics
             resources.constants.app.frameNumber = d3d.frameNumber;
 
             // Dynamic instances: move them, then rebuild the TLAS with their transforms
-            if (Scenes::Animate(scene, d3d.frameNumber)) UpdateSceneTLAS(d3d, resources, scene);
+            if (Scenes::Animate(scene, d3d.frameCounter)) UpdateSceneTLAS(d3d, resources, scene);
             {
                 const auto& eye = scene.GetActiveCamera().data.position;
                 const float camera[3] = { eye.x, eye.y, eye.z };
@@ -2882,6 +2882,7 @@ namespace Graphics
             if (!d3d.vsync && d3d.allowTearing) hr = d3d.swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
             else hr = d3d.swapChain->Present(d3d.vsync, 0);
             d3d.frameNumber++;
+            d3d.frameCounter++;
             return !FAILED(hr);
         }
 

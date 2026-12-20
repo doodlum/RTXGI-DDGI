@@ -13,7 +13,7 @@
 *   t0  ByteAddressBuffer   top level (rewritten every frame)
 *   t1  ByteAddressBuffer   BVH arena: nodes
 *   t2  ByteAddressBuffer   BVH arena: triangles
-*   t3  ByteAddressBuffer   baked attributes, 24 bytes per cluster triangle
+*   t3  ByteAddressBuffer   baked attributes, 32 bytes per cluster triangle
 *   t4  Texture2D           blue noise, 256 x 256
 *   t5  StructuredBuffer    instance object to world transforms (3 rows)
 *   t6  StructuredBuffer    lights (directional ones first)

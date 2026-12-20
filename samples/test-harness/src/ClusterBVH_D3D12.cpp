@@ -121,6 +121,7 @@ namespace Graphics
         {
             std::vector<ClusterCellBuild> cells; // those to replace or remove
             UINT clusters = 0, cellCount = 0, culled = 0;
+            uint64_t levelSum = 0; // over the cut's clusters, for the log's mean level
             // The instances whose culling for size changed since the snapshot before: (instance, its version + 1 when it
             // is now culled; 0 when no longer). cullFull: every culled one is listed (the earlier marks are void).
             std::vector<std::pair<UINT, UINT>> cullChanges;
@@ -474,11 +475,66 @@ namespace Graphics
             if (!CreateRawBuffer(d3d, resources, records.data(), static_cast<UINT>(records.size() * sizeof(ClusterRecord)), slot + 3, &resources.swClusterBuffers[3], &resources.swClusterUploads[3])) return false;
             if (!CreateRawBuffer(d3d, resources, triCluster.data(), static_cast<UINT>(triCluster.size() * 4), resources.swProxyRootSlot + SW_CLUSTER_FLAT_SLOT + 4,
                 &resources.swClusterTriCluster, &resources.swClusterTriClusterUpload)) return false;
-            // The baked attributes (ClusterBakeRGS.hlsl), 24 bytes per cluster triangle: the bake's inputs (mesh, primitive)
-            // where it writes the corners, and the corners' normals (object space, octahedral 16 bit)
+            // The baked attributes (ClusterBakeRGS.hlsl), 32 bytes per cluster triangle: its corners' albedo and coverage and
+            // their emissive (written by the bake), and the corners' normals (object space, octahedral 16 bit, written here).
+            // The bake works per shared vertex, so after them the buffer holds its inputs: the vertex count, each triangle's
+            // (mesh, primitive, area) and, per vertex, the triangle corners that share it (a CSR list). A vertex is shared by
+            // the corners at the same position of the same material primitive at the same LOD level: its colour blends
+            // across triangles like a vertex colour, and never bleeds across materials or LOD levels.
             {
                 const UINT numTris = static_cast<UINT>(triIndices.size() / 3);
-                std::vector<UINT> attr(static_cast<size_t>(numTris) * 6 + 16, 0u);
+                std::vector<UINT> cornerVertex(static_cast<size_t>(numTris) * 3);
+                // Keyed by position, not by the mesh's vertex index: a vertex the mesh splits at a UV seam (or a hard
+                // normal edge) is one point of the surface, and its colour is one too (the normals stay the mesh's own)
+                struct VertexKey
+                {
+                    UINT mesh, primitive, level, p[3];
+                    bool operator==(const VertexKey& o) const { return mesh == o.mesh && primitive == o.primitive && level == o.level && p[0] == o.p[0] && p[1] == o.p[1] && p[2] == o.p[2]; }
+                };
+                struct VertexKeyHash
+                {
+                    size_t operator()(const VertexKey& k) const
+                    {
+                        uint64_t h = 1469598103934665603ull;
+                        for (UINT w : { k.mesh, k.primitive, k.level, k.p[0], k.p[1], k.p[2] }) h = (h ^ w) * 1099511628211ull;
+                        return static_cast<size_t>(h);
+                    }
+                };
+                std::unordered_map<VertexKey, UINT, VertexKeyHash> vertexIds;
+                vertexIds.reserve(static_cast<size_t>(numTris) * 2);
+                for (UINT t = 0; t < numTris; t++)
+                {
+                    VertexKey key = { records[triCluster[t]].mesh, g_clusterCPU.triGeometry[t] & 0x3FFFFFFFu, records[triCluster[t]].level, {} };
+                    for (int k = 0; k < 3; k++)
+                    {
+                        const float* q = &g_clusterCPU.triPositions[(static_cast<size_t>(t) * 3 + k) * 3];
+                        for (int a = 0; a < 3; a++) key.p[a] = CBAsUint(q[a] + 0.f); // (+0: -0 and 0 alike)
+                        cornerVertex[t * 3 + k] = vertexIds.emplace(key, static_cast<UINT>(vertexIds.size())).first->second;
+                    }
+                }
+                const UINT numVerts = static_cast<UINT>(vertexIds.size());
+                const size_t inputs = static_cast<size_t>(numTris) * 8;                      // header: the vertex count
+                const size_t keys = inputs + 4;                                               // per triangle: mesh, primitive, area
+                const size_t starts = keys + static_cast<size_t>(numTris) * 3;               // per vertex: its first corner in the list, and one past the last
+                const size_t corners = starts + numVerts + 1;                                 // the corners (triangle * 3 + k), by vertex
+                std::vector<UINT> attr(corners + static_cast<size_t>(numTris) * 3 + 16, 0u);
+                attr[inputs] = numVerts;
+                for (UINT c = 0; c < numTris * 3; c++) attr[starts + cornerVertex[c] + 1]++;
+                for (UINT v = 0; v < numVerts; v++) attr[starts + v + 1] += attr[starts + v];
+                {
+                    std::vector<UINT> fill(attr.begin() + starts, attr.begin() + starts + numVerts);
+                    for (UINT c = 0; c < numTris * 3; c++) attr[corners + fill[cornerVertex[c]]++] = c;
+                }
+                for (UINT t = 0; t < numTris; t++)
+                {
+                    const float* q = &g_clusterCPU.triPositions[static_cast<size_t>(t) * 9];
+                    const float e1[3] = { q[3] - q[0], q[4] - q[1], q[5] - q[2] }, e2[3] = { q[6] - q[0], q[7] - q[1], q[8] - q[2] };
+                    const float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
+                    const float area = 0.5f * std::sqrt(cx * cx + cy * cy + cz * cz);
+                    attr[keys + t * 3 + 0] = records[triCluster[t]].mesh;
+                    attr[keys + t * 3 + 1] = g_clusterCPU.triGeometry[t] & 0x3FFFFFFFu;
+                    attr[keys + t * 3 + 2] = CBAsUint((std::max)(area, 1e-12f)); // (a sliver still counts a little: its vertices get a value)
+                }
                 const auto oct = [](const auto& n)
                 {
                     const float l = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
@@ -494,9 +550,9 @@ namespace Graphics
                     const std::vector<Graphics::Vertex>& vertices = scene.meshes[mesh].primitives[primitive].vertices;
                     UINT n[3];
                     for (int k = 0; k < 3; k++) n[k] = oct(vertices[triIndices[t * 3 + k]].normal);
-                    attr[t * 6 + 0] = mesh; attr[t * 6 + 1] = primitive;
-                    attr[t * 6 + 4] = n[0] | (n[1] << 16); attr[t * 6 + 5] = n[2];
+                    attr[t * 8 + 6] = n[0] | (n[1] << 16); attr[t * 8 + 7] = n[2];
                 }
+                resources.swClusterAttrVerts = numVerts;
                 SAFE_RELEASE(resources.swClusterAttr); SAFE_RELEASE(resources.swClusterAttrUpload);
                 if (!CreateRawBuffer(d3d, resources, attr.data(), static_cast<UINT>(attr.size() * 4), slot + 4, &resources.swClusterAttr, &resources.swClusterAttrUpload,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return false;
@@ -690,6 +746,7 @@ namespace Graphics
                     if (!(coarserTooCoarse && finerNotNeeded)) continue;
                     wholeList->push_back((static_cast<uint64_t>(s) << 32) | k);
                     snapshot.clusters++;
+                    snapshot.levelSum += r.level;
                 }
             }
             snapshot.cellCount = static_cast<UINT>(lists.size());
@@ -752,7 +809,7 @@ namespace Graphics
             d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &barrier);
             d3d.cmdList[d3d.frameIndex]->SetComputeRootUnorderedAccessView(resources.swVoxelCacheParamIndex, resources.swClusterAttr->GetGPUVirtualAddress());
             const UINT row = 65536;
-            DispatchSoftwareRays(d3d, resources, pso, row, (resources.swClusterAttrTris + row - 1) / row, 1, 64, 1);
+            DispatchSoftwareRays(d3d, resources, pso, row, (resources.swClusterAttrVerts + row - 1) / row, 1, 64, 1);
             barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
             d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &barrier);
@@ -854,7 +911,7 @@ namespace Graphics
                 ClusterCellLive& cell = g_clusterCells[build.key];
                 cell.id = ++g_clusterBuildId;
                 while (cell.id == 0 || cell.id == SW_LIVE_CULLED) cell.id = ++g_clusterBuildId; // 0 is no build
-                cell.builtFrame = d3d.frameNumber;
+                cell.builtFrame = d3d.frameCounter;
                 cell.cutHash = build.cutHash; cell.urgentHash = build.urgentHash; cell.lazyHash = build.lazyHash;
                 cell.members.clear();
                 for (const std::pair<UINT, UINT>& member : build.members)
@@ -924,7 +981,7 @@ namespace Graphics
             resources.swClusterFlatLive = true;
             static UINT logged = 0;
             if (logged++ < 24 || failed) log << "\nCluster LOD snapshot: " << g_clusterCells.size() << " cells (" << built << " rebuilt" << (failed ? ", " + std::to_string(failed) + " NOT, arena full" : "")
-                << "), " << clusters << " clusters, " << tris << " triangles, " << snapshot.culled << " instances culled; cut selected in " << snapshot.selectMs << " ms, all in " << snapshot.ms
+                << "), " << clusters << " clusters, " << tris << " triangles, cut's mean level " << (snapshot.clusters ? static_cast<double>(snapshot.levelSum) / snapshot.clusters : 0.0) << ", " << snapshot.culled << " instances culled; cut selected in " << snapshot.selectMs << " ms, all in " << snapshot.ms
                 << " ms; arena " << g_clusterArena[0].used * 80 / 1048576 << "+" << g_clusterArena[1].used * 16 / 1048576 << " MiB used" << std::flush;
             return true;
         }
@@ -941,8 +998,8 @@ namespace Graphics
                 const std::array<float, 3> camera = { cameraPosition[0], cameraPosition[1], cameraPosition[2] };
                 std::unordered_map<uint64_t, ClusterCellPrev> previous;
                 for (const auto& entry : g_clusterCells)
-                    previous[entry.first] = { entry.second.cutHash, entry.second.urgentHash, entry.second.lazyHash, d3d.frameNumber - entry.second.builtFrame >= d3d.clusterRebuildCooldown };
-                g_clusterLaunchFrame = d3d.frameNumber;
+                    previous[entry.first] = { entry.second.cutHash, entry.second.urgentHash, entry.second.lazyHash, d3d.frameCounter - entry.second.builtFrame >= d3d.clusterRebuildCooldown };
+                g_clusterLaunchFrame = d3d.frameCounter;
                 g_clusterFlatBuild = std::async(std::launch::async, BuildClusterSnapshot, camera, errorThreshold, d3d.instanceCullSize, g_clusterCellSize, d3d.clusterOwnSize, std::move(previous), g_clusterCullResync,
                     std::shared_ptr<const ClusterStatics>(g_clusterStatics));
                 g_clusterStaticsDirty = false;
@@ -977,7 +1034,7 @@ namespace Graphics
                 float moved = 0.f;
                 for (int a = 0; a < 3; a++) moved += (cameraPosition[a] - g_clusterFlatCamera[a]) * (cameraPosition[a] - g_clusterFlatCamera[a]);
                 // (a change to the instances at rest alone: not more often than every 4th frame)
-                if (moved > 0.25f * 0.25f || (g_clusterStaticsDirty && d3d.frameNumber - g_clusterLaunchFrame >= 4) || errorThreshold != g_clusterFlatThreshold || d3d.instanceCullSize != g_clusterFlatCull) launch();
+                if (moved > 0.25f * 0.25f || (g_clusterStaticsDirty && d3d.frameCounter - g_clusterLaunchFrame >= 4) || errorThreshold != g_clusterFlatThreshold || d3d.instanceCullSize != g_clusterFlatCull) launch();
             }
             return resources.swClusterFlatLive;
         }

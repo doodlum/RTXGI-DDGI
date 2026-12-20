@@ -974,7 +974,7 @@ namespace Graphics
             d3d.proxyTris = total;
             g_proxyBuiltBoxes = build.boxes;
             resources.swProxyPendingSet = static_cast<int>(set);
-            resources.swProxySwapFrame = d3d.frameNumber;
+            resources.swProxySwapFrame = d3d.frameCounter;
             return true;
         }
 
@@ -1084,14 +1084,14 @@ namespace Graphics
                     d3d.cmdList[d3d.frameIndex]->CopyBufferRegion(L.readback, 0, L.buffers[0], 0, L.numVerts * PROXY_VERTEX_BYTES);
                     ProxyVertexTransition(d3d, L.buffers[0], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ);
                 }
-                resources.swProxyReadbackFrame = d3d.frameNumber;
+                resources.swProxyReadbackFrame = d3d.frameCounter;
                 resources.swProxyState = 1;
                 return false;
             }
             if (resources.swProxyState == 1)
             {
                 // Every frame waits for the one MAX_FRAMES_IN_FLIGHT before it: the copies are done by now
-                if (d3d.frameNumber < resources.swProxyReadbackFrame + MAX_FRAMES_IN_FLIGHT + 1) return false;
+                if (d3d.frameCounter < resources.swProxyReadbackFrame + MAX_FRAMES_IN_FLIGHT + 1) return false;
                 for (UINT level = 0; level < resources.swProxyNumLevels; level++)
                 {
                     SoftwareProxyLevel& L = resources.swProxy[level];
@@ -1164,7 +1164,7 @@ namespace Graphics
 
             // The BVH follows the shells as they scroll: rebuilt on a worker thread, into the set not live, once no
             // frame in flight can still read that set
-            const bool setFree = d3d.frameNumber >= resources.swProxySwapFrame + MAX_FRAMES_IN_FLIGHT + 1;
+            const bool setFree = d3d.frameCounter >= resources.swProxySwapFrame + MAX_FRAMES_IN_FLIGHT + 1;
             if (g_proxyBuild.valid())
             {
                 if (g_proxyBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)

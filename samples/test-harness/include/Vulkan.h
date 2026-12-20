@@ -248,6 +248,7 @@ namespace Graphics
 
             uint32_t                                frameIndex = 0;
             uint32_t                                frameNumber = 1;
+            uint32_t                                frameCounter = 0;  // frames since start, never reset (frameNumber restarts when the camera moves)
             uint32_t                                imageIndex = 0;
 
             int                                     width = 0;

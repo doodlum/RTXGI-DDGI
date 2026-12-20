@@ -4,24 +4,34 @@
 * that tracing binds nothing per material (a renderer without bindless textures bakes each mesh once, when it loads,
 * with its textures bound the ordinary way).
 *
-* 24 bytes per cluster triangle:
-*    0, 4, 8   its three corners: albedo (rgb, square root encoded) and coverage (a: the share of the triangle
-*              around the corner that passes its material's alpha test; 255 for opaque materials)
-*   12         emissive (ProxyPackEmissive), one for the triangle
-*   16, 20     the corners' normals, object space, octahedral 16 bit each (written by the CPU)
+* 32 bytes per cluster triangle, as SWKernel.hlsl reads them:
+*    0, 4, 8   its three corners: albedo (rgb, square root encoded) and coverage (a: the share of the surface around
+*              the vertex that passes its material's alpha test; 255 for opaque materials)
+*   12, 16, 20 its three corners' emissive (ProxyPackEmissive)
+*   24, 28     the corners' normals, object space, octahedral 16 bit each (the mesh's vertex normals, written by the CPU)
 *
-* ClusterAttrBake: a thread per cluster triangle. The CPU leaves the triangle's mesh and primitive in its first two
-* words; the bake reads its corners' UVs, samples the albedo texture over an 8 x 8 grid on the triangle at the mip
-* whose texels match the grid's spacing (alpha at mip 0), and writes each corner the average of the samples weighted
-* by that corner's barycentric: colours meet smoothly across a triangle, and a simplified triangle carries the
-* average of the texture it spans.
+* The values are per shared vertex, as vertex colours are: every corner at the same position of the
+* same material primitive at the same LOD level holds the same value, so the surface blends across triangle edges
+* with no step. Each is the texture's projection onto the vertex's hat function (the barycentric that is 1 at the
+* vertex and 0 at the far edge of each triangle around it), integrated over all its triangles by area:
+*      value(v) = sum over its triangles of the integral of b_v * value  /  the same of b_v
+* which is the area-weighted average of the surface around the vertex, nearer texels counting more.
+* Albedo averages only the texels that pass the alpha test (cut-out texels' colour never bleeds in); coverage is the
+* share that passes, as the same hat-weighted integral.
+*
+* ClusterAttrBake: a thread per shared vertex. After the 32 byte records the CPU leaves: the vertex count; each
+* triangle's mesh, primitive and object space area; per vertex, the range of its corners in a list of corners
+* (triangle * 3 + k). The thread samples each of its triangles on an n x n grid of barycentric points, n chosen so
+* that the grid is as dense as the texture's texels over the triangle (alpha is tested at mip 0, as the renderer
+* tests it) up to 32 x 32, and the colour is read at the mip whose texels match the grid's spacing: every texel the
+* triangle covers counts. It writes its value into its own corners only, so no two threads write the same word.
 */
 
 #include "include/Proxy.hlsl"
 
 RWByteAddressBuffer ClusterAttrRW : register(u0, space3);
 
-#define CLUSTER_ATTR_BYTES 24u
+#define CLUSTER_ATTR_BYTES 32u
 
 // The grid point (i, j) of n x n on a triangle, as barycentrics (the square folded onto the triangle)
 float3 ClusterGridPoint(uint i, uint j, uint n)
@@ -39,71 +49,99 @@ uint ClusterPackCorner(float3 albedo, float coverage)
 
 void ClusterAttrBake()
 {
-    const uint tri = DispatchRaysIndex().y * DispatchRaysDimensions().x + DispatchRaysIndex().x;
+    const uint vertex = DispatchRaysIndex().y * DispatchRaysDimensions().x + DispatchRaysIndex().x;
     uint bytes;
     ByteAddrBuffer[SW_PROXY_ROOT + SW_CLUSTER_SLOT + 2u].GetDimensions(bytes); // the cluster triangles' indices
-    if (tri >= bytes / 12u) return;
+    const uint numTris = bytes / 12u;
+    const uint inputs = numTris * CLUSTER_ATTR_BYTES;
+    const uint numVerts = ClusterAttrRW.Load(inputs);
+    if (vertex >= numVerts) return;
+    const uint keys = inputs + 16u;                     // per triangle: mesh, primitive, area
+    const uint starts = keys + numTris * 12u;           // per vertex: the range of its corners
+    const uint corners = starts + (numVerts + 1u) * 4u; // the corners
+    const uint2 range = ClusterAttrRW.Load2(starts + vertex * 4u);
 
-    const uint2 key = ClusterAttrRW.Load2(tri * CLUSTER_ATTR_BYTES); // mesh, primitive
-    GeometryData geometry;
-    GetGeometryData(key.x, key.y, geometry);
-    const Material material = GetMaterial(geometry);
-    const uint3 indices = ByteAddrBuffer[SW_PROXY_ROOT + SW_CLUSTER_SLOT + 2u].Load3(tri * 12u);
-    float2 uv[3];
-    [unroll] for (uint k = 0; k < 3; k++) uv[k] = asfloat(GetVertexBuffer(key.x).Load2(geometry.vertexByteAddress + indices[k] * 48u + 40u));
-
-    float3 corner[3] = { material.albedo, material.albedo, material.albedo };
-    float coverage[3] = { 1.f, 1.f, 1.f };
-    if (material.albedoTexIdx > -1)
+    // Integrals over the vertex's triangles, by area: of b * albedo over the texels that pass the alpha test, of b over
+    // them, of b * albedo over all, of b over all, of b * emissive
+    float3 passColour = 0.f, allColour = 0.f, emissive = 0.f;
+    float passWeight = 0.f, allWeight = 0.f;
+    for (uint c = range.x; c < range.y; c++)
     {
-        Texture2D<float4> tex = GetTex2D(material.albedoTexIdx);
-        uint width, height, numLevels;
-        tex.GetDimensions(0, width, height, numLevels);
-        const uint N = 8;
+        const uint corner = ClusterAttrRW.Load(corners + c * 4u);
+        const uint tri = corner / 3u, k = corner - tri * 3u;
+        const uint3 key = ClusterAttrRW.Load3(keys + tri * 12u); // mesh, primitive, area
+        const float area = asfloat(key.z);
+        GeometryData geometry;
+        GetGeometryData(key.x, key.y, geometry);
+        const Material material = GetMaterial(geometry);
+        const uint3 indices = ByteAddrBuffer[SW_PROXY_ROOT + SW_CLUSTER_SLOT + 2u].Load3(tri * 12u);
+        float2 uv[3];
+        [unroll] for (uint q = 0; q < 3; q++) uv[q] = asfloat(GetVertexBuffer(key.x).Load2(geometry.vertexByteAddress + indices[q] * 48u + 40u));
         const float uvArea = 0.5f * abs((uv[1].x - uv[0].x) * (uv[2].y - uv[0].y) - (uv[2].x - uv[0].x) * (uv[1].y - uv[0].y));
-        const float mip = clamp(log2(max(sqrt(uvArea / float(N * N)) * max(width, height), 1.f)), 0.f, (float)(numLevels - 1));
-        float3 passed[3] = { float3(0.f, 0.f, 0.f), float3(0.f, 0.f, 0.f), float3(0.f, 0.f, 0.f) };
-        float3 all = 0.f;
-        float passWeight[3] = { 0.f, 0.f, 0.f }, allWeight[3] = { 0.f, 0.f, 0.f };
-        for (uint i = 0; i < N; i++)
+
+        const bool albedoTex = material.albedoTexIdx > -1;
+        const bool emissiveTex = material.emissiveTexIdx > -1 && any(material.emissiveColor > 0.f);
+        if (!albedoTex && !emissiveTex)
         {
-            for (uint j = 0; j < N; j++)
+            // Constant over the triangle: the integral of b is a third of its area
+            const float w = area / 3.f;
+            passColour += w * material.albedo; passWeight += w;
+            allColour += w * material.albedo; allWeight += w;
+            emissive += w * material.emissiveColor;
+            continue;
+        }
+
+        // The grid as dense as the densest texture's texels over the triangle (between 4 x 4 and 32 x 32)
+        uint aw = 1, ah = 1, aLevels = 1, ew = 1, eh = 1, eLevels = 1;
+        Texture2D<float4> albedoMap = GetTex2D(max(material.albedoTexIdx, 0));
+        Texture2D<float4> emissiveMap = GetTex2D(max(material.emissiveTexIdx, 0));
+        if (albedoTex) albedoMap.GetDimensions(0, aw, ah, aLevels);
+        if (emissiveTex) emissiveMap.GetDimensions(0, ew, eh, eLevels);
+        const float texels = uvArea * float(max(aw * ah, ew * eh));
+        const uint n = (uint)clamp(ceil(sqrt(2.f * texels)), 4.f, 32.f);
+        const float spacing = sqrt(uvArea / float(n * n)); // in UV, between the grid's points
+        const float aMip = clamp(log2(max(spacing * max(aw, ah), 1.f)), 0.f, float(aLevels - 1));
+        const float eMip = clamp(log2(max(spacing * max(ew, eh), 1.f)), 0.f, float(eLevels - 1));
+
+        // Means over the grid of b, b * pass, b * colour..., times the area: the integrals over this triangle
+        float3 tPass = 0.f, tAll = 0.f, tEmissive = 0.f;
+        float tPassW = 0.f, tAllW = 0.f;
+        for (uint i = 0; i < n; i++)
+        {
+            for (uint j = 0; j < n; j++)
             {
-                const float3 b = ClusterGridPoint(i, j, N);
+                const float3 b = ClusterGridPoint(i, j, n);
+                const float w = b[k];
+                if (w <= 0.f) continue;
                 const float2 p = uv[0] * b.x + uv[1] * b.y + uv[2] * b.z;
-                const float3 colour = tex.SampleLevel(GetBilinearWrapSampler(), p, mip).rgb;
-                const bool pass = material.alphaMode == 0 || material.opacity * tex.SampleLevel(GetBilinearWrapSampler(), p, 0).a >= material.alphaCutoff;
-                all += colour;
-                [unroll] for (uint c = 0; c < 3; c++)
+                float3 colour = material.albedo;
+                bool pass = true;
+                if (albedoTex)
                 {
-                    allWeight[c] += b[c];
-                    if (pass) { passWeight[c] += b[c]; passed[c] += b[c] * colour; }
+                    colour *= albedoMap.SampleLevel(GetBilinearWrapSampler(), p, aMip).rgb;
+                    pass = material.alphaMode == 0 || material.opacity * albedoMap.SampleLevel(GetBilinearWrapSampler(), p, 0).a >= material.alphaCutoff;
                 }
+                tAll += w * colour; tAllW += w;
+                if (pass) { tPass += w * colour; tPassW += w; }
+                tEmissive += w * (emissiveTex ? material.emissiveColor * emissiveMap.SampleLevel(GetBilinearWrapSampler(), p, eMip).rgb : material.emissiveColor);
             }
         }
-        [unroll] for (uint c = 0; c < 3; c++)
-        {
-            coverage[c] = passWeight[c] / max(allWeight[c], 1e-6f);
-            corner[c] = material.albedo * (passWeight[c] > 0.f ? passed[c] / passWeight[c] : all / float(N * N));
-        }
+        // The grid's points are uniform over the triangle: a mean over all n * n of them, times the area, is the integral
+        const float scale = area / float(n * n);
+        passColour += tPass * scale; passWeight += tPassW * scale;
+        allColour += tAll * scale; allWeight += tAllW * scale;
+        emissive += tEmissive * scale;
     }
 
-    float3 emissive = material.emissiveColor;
-    if (material.emissiveTexIdx > -1 && any(emissive > 0.f))
+    const float3 albedo = passWeight > 0.f ? passColour / passWeight : allColour / max(allWeight, 1e-30f);
+    const float coverage = passWeight / max(allWeight, 1e-30f);
+    const uint albedoWord = ClusterPackCorner(albedo, coverage);
+    const uint emissiveWord = ProxyPackEmissive(emissive / max(allWeight, 1e-30f));
+    for (uint c2 = range.x; c2 < range.y; c2++)
     {
-        Texture2D<float4> tex = GetTex2D(material.emissiveTexIdx);
-        uint width, height, numLevels;
-        tex.GetDimensions(0, width, height, numLevels);
-        float3 sum = 0.f;
-        for (uint i = 0; i < 4; i++)
-            for (uint j = 0; j < 4; j++)
-            {
-                const float3 b = ClusterGridPoint(i, j, 4);
-                sum += tex.SampleLevel(GetBilinearWrapSampler(), uv[0] * b.x + uv[1] * b.y + uv[2] * b.z, numLevels / 2.f).rgb;
-            }
-        emissive *= sum / 16.f;
+        const uint corner = ClusterAttrRW.Load(corners + c2 * 4u);
+        const uint tri = corner / 3u, k = corner - tri * 3u;
+        ClusterAttrRW.Store(tri * CLUSTER_ATTR_BYTES + k * 4u, albedoWord);
+        ClusterAttrRW.Store(tri * CLUSTER_ATTR_BYTES + 12u + k * 4u, emissiveWord);
     }
-
-    ClusterAttrRW.Store4(tri * CLUSTER_ATTR_BYTES, uint4(ClusterPackCorner(corner[0], coverage[0]), ClusterPackCorner(corner[1], coverage[1]),
-        ClusterPackCorner(corner[2], coverage[2]), ProxyPackEmissive(emissive)));
 }

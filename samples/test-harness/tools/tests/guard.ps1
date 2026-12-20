@@ -8,17 +8,19 @@ param(
     [int] $Frames = 1000,
     [int] $LoadSec = 300,
     [int] $StallSec = 60,
-    [double] $MaxGB = 12
+    [double] $MaxGB = 12,
+    [switch] $Beside   # run beside an open harness (its own working folder, no busy check): for image checks, not timing
 )
 $ErrorActionPreference = 'Continue'
 $root = (Resolve-Path "$PSScriptRoot\..\..\..\..").Path
 $exe = Join-Path $root 'build\samples\bin\d3d12\Release\TestHarness-D3D12.exe'
 $cfg = if ($Config -like '*.ini') { $Config } else { "x-$Config.ini" }
 if (-not $Out) { $Out = Join-Path $root "out\tests\$($cfg -replace '\.ini$','')" }
-if (Get-Process -Name TestHarness-D3D12 -ErrorAction SilentlyContinue) { Write-Output 'BUSY'; exit 1 }
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out) # absolute: .NET calls resolve against another directory
+if (-not $Beside -and (Get-Process -Name TestHarness-D3D12 -ErrorAction SilentlyContinue)) { Write-Output 'BUSY'; exit 1 }
 
 # The configs name the sample root as ../../../samples/test-harness/ from the working directory.
-$run = Join-Path $root 'out\run\d3d12'
+$run = Join-Path $root ($(if ($Beside) { 'out\run\beside' } else { 'out\run\d3d12' }))
 New-Item -ItemType Directory -Force $run | Out-Null
 Remove-Item "$run\log.txt" -ErrorAction SilentlyContinue
 if (-not $env:RTXGI_SCREENSHOT_SEQ) { $env:RTXGI_SCREENSHOT_SEQ = '100000 1 1' }

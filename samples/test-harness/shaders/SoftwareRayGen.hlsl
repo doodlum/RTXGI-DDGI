@@ -518,7 +518,7 @@ bool SWClusterAlphaPass(uint meshIndex, uint geometryIndex, uint tri, float2 bar
     return true; // measurement: every triangle opaque
 #elif SW_CLUSTER_ALPHA != 0
     // The coverage baked at its corners: as a probability (dithered), or opaque from a half up
-    const uint3 corners = ByteAddrBuffer[SW_PROXY_ROOT + SW_CLUSTER_SLOT + 4u].Load3(tri * 24u);
+    const uint3 corners = ByteAddrBuffer[SW_PROXY_ROOT + SW_CLUSTER_SLOT + 4u].Load3(tri * 32u); // (SWK_ATTR_BYTES)
     const float coverage = (float(corners.x >> 24) * (1.f - bary.x - bary.y) + float(corners.y >> 24) * bary.x + float(corners.z >> 24) * bary.y) * (1.f / 255.f);
 #if SW_CLUSTER_ALPHA == 1
     return SWDitherThreshold(0u, tri) < coverage;

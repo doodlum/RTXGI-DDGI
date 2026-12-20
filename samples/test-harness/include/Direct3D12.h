@@ -163,7 +163,8 @@ namespace Graphics
             HANDLE                       fenceEvent[MAX_FRAMES_IN_FLIGHT];
             HANDLE                       immediateFenceEvent;
             UINT                         frameIndex = 0;
-            UINT                         frameNumber = 0;
+            UINT                         frameNumber = 0;      // reset to 1 when the camera moves (path tracer accumulation)
+            UINT                         frameCounter = 0;     // frames since start, never reset: for anything that counts frames apart
 
             D3D12_VIEWPORT               viewport;
             D3D12_RECT                   scissor;
@@ -359,6 +360,7 @@ namespace Graphics
             ID3D12Resource*                        swClusterAttr = nullptr;     // each cluster triangle's baked albedo, coverage, emissive and normals (ClusterBakeRGS.hlsl)
             ID3D12Resource*                        swClusterAttrUpload = nullptr;
             UINT                                   swClusterAttrTris = 0;
+            UINT                                   swClusterAttrVerts = 0;      // the shared vertices the bake runs over (a thread each)
             bool                                   swClusterAttrBaked = false;
             UINT                                   swClusterLeaves = 0;         // the live cut's clusters
             ID3D12PipelineState*                   swProxyWeldPSO[3] = {};      // the bake's shared point passes (owned by DDGI)
