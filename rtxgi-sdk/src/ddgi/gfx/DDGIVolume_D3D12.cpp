@@ -333,14 +333,14 @@ namespace rtxgi
                     if(volume->GetBindlessType() == EBindlessType::RESOURCE_ARRAYS)
                     {
                         // Only need to set descriptor tables when using traditional resource array bindless
-                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
-                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), volume->GetSamplerDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
+                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), rtxgi::HeapStartGPU(volume->GetSamplerDescriptorHeap()));
                     }
                 }
                 else
                 {
                     // Bound resources, using the SDK's root signature
-                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
                 }
 
                 // Get the number of probes on each axis
@@ -396,14 +396,14 @@ namespace rtxgi
                     if (volume->GetBindlessType() == EBindlessType::RESOURCE_ARRAYS)
                     {
                         // Only need to set descriptor tables when using traditional resource array bindless
-                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
-                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), volume->GetSamplerDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
+                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), rtxgi::HeapStartGPU(volume->GetSamplerDescriptorHeap()));
                     }
                 }
                 else
                 {
                     // Bound resources, using the SDK's root signature
-                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
                 }
 
                 // Get the number of probes on each axis
@@ -442,7 +442,7 @@ namespace rtxgi
             return ERTXGIStatus::OK;
         }
 
-        ERTXGIStatus RelocateDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes)
+        ERTXGIStatus RelocateDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes, bool resetOnly)
         {
             if (bInsertPerfMarkers) PIXBeginEvent(cmdList, PIX_COLOR(RTXGI_PERF_MARKER_GREEN), "RTXGI DDGI Relocate Probes");
 
@@ -476,14 +476,14 @@ namespace rtxgi
                     if (volume->GetBindlessType() == EBindlessType::RESOURCE_ARRAYS)
                     {
                         // Only need to set descriptor tables when using traditional resource array bindless
-                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
-                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), volume->GetSamplerDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
+                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), rtxgi::HeapStartGPU(volume->GetSamplerDescriptorHeap()));
                     }
                 }
                 else
                 {
                     // Bound resources, using the SDK's root signature
-                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
                 }
 
                 // Reset all probe offsets to zero
@@ -505,6 +505,11 @@ namespace rtxgi
             {
                 cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
                 barriers.clear();
+            }
+            if (resetOnly)
+            {
+                if (bInsertPerfMarkers) PIXEndEvent(cmdList);
+                return ERTXGIStatus::OK;
             }
 
             // Probe Relocation
@@ -531,14 +536,14 @@ namespace rtxgi
                     if (volume->GetBindlessType() == EBindlessType::RESOURCE_ARRAYS)
                     {
                         // Only need to set descriptor tables when using traditional resource array bindless
-                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
-                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), volume->GetSamplerDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
+                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), rtxgi::HeapStartGPU(volume->GetSamplerDescriptorHeap()));
                     }
                 }
                 else
                 {
                     // Bound resources, using the SDK's root signature
-                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
                 }
 
                 // Probe relocation
@@ -560,7 +565,7 @@ namespace rtxgi
             return ERTXGIStatus::OK;
         }
 
-        ERTXGIStatus ClassifyDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes)
+        ERTXGIStatus ClassifyDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes, bool resetOnly)
         {
             if (bInsertPerfMarkers) PIXBeginEvent(cmdList, PIX_COLOR(RTXGI_PERF_MARKER_GREEN), "RTXGI DDGI Classify Probes");
 
@@ -593,14 +598,14 @@ namespace rtxgi
                     if (volume->GetBindlessType() == EBindlessType::RESOURCE_ARRAYS)
                     {
                         // Only need to set descriptor tables when using traditional resource array bindless
-                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
-                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), volume->GetSamplerDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
+                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), rtxgi::HeapStartGPU(volume->GetSamplerDescriptorHeap()));
                     }
                 }
                 else
                 {
                     // Bound resources, using the SDK's root signature
-                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
                 }
 
                 // Reset all probe offsets to zero
@@ -622,6 +627,11 @@ namespace rtxgi
             {
                 cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
                 barriers.clear();
+            }
+            if (resetOnly)
+            {
+                if (bInsertPerfMarkers) PIXEndEvent(cmdList);
+                return ERTXGIStatus::OK;
             }
 
             // Probe Classification
@@ -648,14 +658,14 @@ namespace rtxgi
                     if (volume->GetBindlessType() == EBindlessType::RESOURCE_ARRAYS)
                     {
                         // Only need to set descriptor tables when using traditional resource array bindless
-                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
-                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), volume->GetSamplerDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
+                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), rtxgi::HeapStartGPU(volume->GetSamplerDescriptorHeap()));
                     }
                 }
                 else
                 {
                     // Bound resources, using the SDK's root signature
-                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
                 }
 
                 // Probe classification
@@ -706,14 +716,14 @@ namespace rtxgi
                     if (volume->GetBindlessType() == EBindlessType::RESOURCE_ARRAYS)
                     {
                         // Only need to set descriptor tables when using traditional resource array bindless
-                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
-                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), volume->GetSamplerDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                        cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
+                        if (volume->GetSamplerDescriptorHeap()) cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotSamplerDescriptorTable(), rtxgi::HeapStartGPU(volume->GetSamplerDescriptorHeap()));
                     }
                 }
                 else
                 {
                     // Bound resources, using the SDK's root signature
-                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), volume->GetResourceDescriptorHeap()->GetGPUDescriptorHandleForHeapStart());
+                    cmdList->SetComputeRootDescriptorTable(volume->GetRootParamSlotResourceDescriptorTable(), rtxgi::HeapStartGPU(volume->GetResourceDescriptorHeap()));
                 }
 
                 // Get the number of probes on the XYZ dimensions of the texture
@@ -1382,7 +1392,7 @@ namespace rtxgi
         bool DDGIVolume::CreateDescriptors()
         {
             D3D12_CPU_DESCRIPTOR_HANDLE cbvHandle, srvHandle, uavHandle;
-            D3D12_CPU_DESCRIPTOR_HANDLE heapStart = m_descriptorHeapDesc.resources->GetCPUDescriptorHandleForHeapStart();
+            D3D12_CPU_DESCRIPTOR_HANDLE heapStart = rtxgi::HeapStartCPU(m_descriptorHeapDesc.resources);
 
             // Constants structured buffer descriptor
             {
@@ -1499,7 +1509,7 @@ namespace rtxgi
 
             // Probe Irradiance
             rtvDesc.Format = GetDDGIVolumeTextureFormat(EDDGIVolumeTextureType::Irradiance, m_desc.probeIrradianceFormat);
-            m_probeIrradianceRTV = m_rtvDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
+            m_probeIrradianceRTV = rtxgi::HeapStartCPU(m_rtvDescriptorHeap);
             m_device->CreateRenderTargetView(m_probeIrradiance, &rtvDesc, m_probeIrradianceRTV);
 
             // Probe Distance

@@ -50,11 +50,23 @@ void DDGIStoreProbeRayFrontfaceHit(RWTexture2DArray<float4> RayData, uint3 coord
 {
     if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x4)
     {
+    #if defined(RTXGI_DDGI_SM50) && RTXGI_DDGI_SM50
+        // Shader Model 5.0 cannot write part of a texel (it would have to read a multi-channel typed UAV): the
+        // radiance of a ray stored this way is not used, so the whole texel is written
+        RayData[coords] = float4(0.f, 0.f, 0.f, hitT);
+    #else
         RayData[coords].w = hitT;
+    #endif
     }
     else if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x2)
     {
+    #if defined(RTXGI_DDGI_SM50) && RTXGI_DDGI_SM50
+        // Shader Model 5.0 cannot write part of a texel (it would have to read a multi-channel typed UAV): the
+        // radiance of a ray stored this way is not used, so the whole texel is written
+        RayData[coords] = float4(0.f, hitT, 0.f, 0.f);
+    #else
         RayData[coords].g = hitT;
+    #endif
     }
 }
 
@@ -64,11 +76,23 @@ void DDGIStoreProbeRayBackfaceHit(RWTexture2DArray<float4> RayData, uint3 coords
     // Shorten the hit distance on a backface hit by 80% to decrease the influence of the probe during irradiance sampling.
     if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x4)
     {
+    #if defined(RTXGI_DDGI_SM50) && RTXGI_DDGI_SM50
+        // Shader Model 5.0 cannot write part of a texel (it would have to read a multi-channel typed UAV): the
+        // radiance of a ray stored this way is not used, so the whole texel is written
+        RayData[coords] = float4(0.f, 0.f, 0.f, -hitT * 0.2f);
+    #else
         RayData[coords].w = -hitT * 0.2f;
+    #endif
     }
     else if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x2)
     {
+    #if defined(RTXGI_DDGI_SM50) && RTXGI_DDGI_SM50
+        // Shader Model 5.0 cannot write part of a texel (it would have to read a multi-channel typed UAV): the
+        // radiance of a ray stored this way is not used, so the whole texel is written
+        RayData[coords] = float4(0.f, -hitT * 0.2f, 0.f, 0.f);
+    #else
         RayData[coords].g = -hitT * 0.2f;
+    #endif
     }
 }
 
@@ -76,6 +100,7 @@ void DDGIStoreProbeRayBackfaceHit(RWTexture2DArray<float4> RayData, uint3 coords
 // Probe Ray Data Texture Read Helpers
 //------------------------------------------------------------------------
 
+#if !RTXGI_DDGI_SM50_FIXED // (a load from a typed UAV of a format Direct3D 11.0 cannot load: not compiled where it must not be used)
 float3 DDGILoadProbeRayRadiance(RWTexture2DArray<float4> RayData, uint3 coords, DDGIVolumeDescGPU volume)
 {
     if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x4)
@@ -88,8 +113,37 @@ float3 DDGILoadProbeRayRadiance(RWTexture2DArray<float4> RayData, uint3 coords, 
     }
     return float3(0.f, 0.f, 0.f);
 }
+#endif
 
+float3 DDGILoadProbeRayRadiance(Texture2DArray<float4> RayData, uint3 coords, DDGIVolumeDescGPU volume)
+{
+    if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x4)
+    {
+        return RayData[coords].rgb;
+    }
+    else if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x2)
+    {
+        return RTXGIUintToFloat3(asuint(RayData[coords].r));
+    }
+    return float3(0.f, 0.f, 0.f);
+}
+
+#if !RTXGI_DDGI_SM50_FIXED // (a load from a typed UAV of a format Direct3D 11.0 cannot load: not compiled where it must not be used)
 float DDGILoadProbeRayDistance(RWTexture2DArray<float4> RayData, uint3 coords, DDGIVolumeDescGPU volume)
+{
+    if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x4)
+    {
+        return RayData[coords].a;
+    }
+    else if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x2)
+    {
+        return RayData[coords].g;
+    }
+    return 0.f;
+}
+#endif
+
+float DDGILoadProbeRayDistance(Texture2DArray<float4> RayData, uint3 coords, DDGIVolumeDescGPU volume)
 {
     if (volume.probeRayDataFormat == RTXGI_DDGI_VOLUME_TEXTURE_FORMAT_F32x4)
     {
@@ -105,6 +159,61 @@ float DDGILoadProbeRayDistance(RWTexture2DArray<float4> RayData, uint3 coords, D
 //------------------------------------------------------------------------
 // Probe Ray Direction
 //------------------------------------------------------------------------
+
+//------------------------------------------------------------------------
+// Per-probe scheduling (DDGIVolumeResourceIndices::probeScheduleUAVIndex)
+//------------------------------------------------------------------------
+
+#define RTXGI_DDGI_PROBE_SCHEDULE_SKIP   0  // not updated this frame: blending, relocation and classification leave it
+#define RTXGI_DDGI_PROBE_SCHEDULE_TRACE  1  // its rays traced (a full update, its hits cached)
+#define RTXGI_DDGI_PROBE_SCHEDULE_RELIGHT 2 // its cached hits lit again (lighting only), its rays as when they were traced
+#define RTXGI_DDGI_PROBE_SCHEDULE_NEW    3  // traced: it came in with a scroll, or has no hits cached yet
+
+uint DDGIScheduleHash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352dU;
+    x ^= x >> 15; x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+/**
+ * A probe's own random ray rotation (a unit quaternion, uniform: Shoemake), from its index and generation: its rays
+ * keep their directions from its trace to its next, so a lighting only update lights the hits they found.
+ */
+float4 DDGIGetScheduledRayRotation(uint probeIndex, uint generation)
+{
+    uint h0 = DDGIScheduleHash(probeIndex * 0x9E3779B9U ^ DDGIScheduleHash(generation + 0x632BE5ABU));
+    uint h1 = DDGIScheduleHash(h0 ^ 0x85EBCA6BU);
+    uint h2 = DDGIScheduleHash(h1 ^ 0xC2B2AE35U);
+    float u1 = float(h0 >> 8) / 16777216.f;
+    float u2 = float(h1 >> 8) / 16777216.f * 6.28318530718f;
+    float u3 = float(h2 >> 8) / 16777216.f * 6.28318530718f;
+    float a = sqrt(1.f - u1), b = sqrt(u1);
+    return float4(a * sin(u2), a * cos(u2), b * sin(u3), b * cos(u3));
+}
+
+/**
+ * Computes a spherically distributed, normalized ray direction for the given ray index in a set of ray samples.
+ * Applies the given random probe ray rotation to "non-fixed" ray direction samples.
+ */
+float3 DDGIGetProbeRayDirection(int rayIndex, DDGIVolumeDescGPU volume, float4 rotation)
+{
+    bool isFixedRay = false;
+    int sampleIndex = rayIndex;
+    int numRays = volume.probeNumRays;
+
+    if (volume.probeRelocationEnabled || volume.probeClassificationEnabled)
+    {
+        isFixedRay = (rayIndex < RTXGI_DDGI_NUM_FIXED_RAYS);
+        sampleIndex = isFixedRay ? rayIndex : (rayIndex - RTXGI_DDGI_NUM_FIXED_RAYS);
+        numRays = isFixedRay ? RTXGI_DDGI_NUM_FIXED_RAYS : (numRays - RTXGI_DDGI_NUM_FIXED_RAYS);
+    }
+
+    float3 direction = RTXGISphericalFibonacci(sampleIndex, numRays);
+    if (isFixedRay) return normalize(direction);
+    return normalize(RTXGIQuaternionRotate(direction, RTXGIQuaternionConjugate(rotation)));
+}
 
 /**
  * Computes a spherically distributed, normalized ray direction for the given ray index in a set of ray samples.

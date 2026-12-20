@@ -67,6 +67,7 @@ void CS(uint3 DispatchThreadID : SV_DispatchThreadID)
 
         // Compute indirect lighting
         float3 irradiance = 0.f;
+        float cascadeRemaining = 1.f;
 
         // Get the structured buffers
         StructuredBuffer<DDGIVolumeDescGPUPacked> DDGIVolumes = GetDDGIVolumeConstants(GetDDGIVolumeConstantsIndex());
@@ -93,6 +94,16 @@ void CS(uint3 DispatchThreadID : SV_DispatchThreadID)
 
             // Get the blend weight for this volume's contribution to the surface
             float blendWeight = DDGIGetVolumeBlendWeight(worldPosHitT.xyz, volume);
+        #if DDGI_CASCADES
+            // Cascades, finest first: each takes what its weight allows of what finer ones left over
+            if (blendWeight > 0)
+            {
+                irradiance += cascadeRemaining * blendWeight * DDGIGetVolumeIrradiance(worldPosHitT.xyz, surfaceBias, normal, volume, resources);
+                cascadeRemaining *= (1.f - blendWeight);
+                if (cascadeRemaining <= 0.f) break;
+            }
+            continue;
+        #endif
             if(blendWeight > 0)
             {
                 // Get irradiance for the world-space position in the volume

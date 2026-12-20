@@ -57,6 +57,7 @@ namespace Configs
         uint32_t           probeNumDistanceTexels = 0;
 
         float              probeHysteresis = 0.f;
+        bool               unbiasedBlend = false;  // blend the history without a bias to dark (DDGIVolumeDesc::probeBlendingUnbiased)
         float              probeMaxRayDistance = 0.f;
         float              probeNormalBias = 0.f;
         float              probeViewBias = 0.f;
@@ -92,6 +93,27 @@ namespace Configs
         bool shaderExecutionReordering = false;
         uint32_t selectedVolume = 0;
         std::vector<DDGIVolume> volumes;
+
+        // Camera-centred cascades: ddgi.cascades.count > 0 replaces the configured volumes with this many
+        // scrolling volumes, volume 0 being their template. Each cascade doubles the probe spacing of the last.
+        uint32_t           cascadeCount = 0;
+        bool               cascadesEnabled = true;              // false: the configured volumes instead (the proxy keeps following the camera)
+        bool               rebuild = false;                     // recreate the volumes (cascadesEnabled changed)
+        std::vector<DDGIVolume> configuredVolumes;              // the config file's volumes, before the cascades replace them
+        DirectX::XMINT3    cascadeProbeCounts = { 16, 8, 16 };  // world space, as volume probe counts
+        float              cascadeProbeSpacing = 2.f;           // of the finest cascade
+        float              cascadeRayLength = 1.f;              // a cascade's ray length, in cascade widths (the coarsest: always 1)
+        bool               cascadeTimeSliced = true;            // trace and blend one cascade a frame, in turn
+
+        // Assassin's Creed style probe updates (ddgi.ac.*): every volume every frame, a budget of probes chosen by
+        // priority: new probes (scrolled in, or never traced) traced first, all of them (over the budget if need be); then of
+        // what is left, traceShare traced in turn (round robin over all probes, the biggest cascade first), the rest
+        // lit again from their cached hits (lighting only, round robin the same way)
+        bool               acProbeUpdates = true;
+        uint32_t           acProbeBudget = 512;
+        float              acTraceShare = 0.16f;
+        uint32_t           acNewTraces = 4;     // a new probe's traces before the round robin (relocation and classification settle)
+        DirectX::XMFLOAT3  cascadeAnchor = { 0.f, 0.f, 0.f };   // the active camera, set each frame
     };
 
     // ------------------------------------------------
@@ -187,6 +209,26 @@ namespace Configs
         DirectX::XMFLOAT3 skyColor = { 0.f, 0.f, 0.f };
         float skyIntensity = 1.f;
 
+        // A moving test cube (scene.movingCube.*): it slides between center - travel and center + travel
+        bool movingCube = false;
+        DirectX::XMFLOAT3 movingCubeCenter = { 0.f, 0.5f, 0.f };
+        float movingCubeSize = 1.f;
+        DirectX::XMFLOAT3 movingCubeTravel = { 6.f, 0.f, 0.f };
+        float movingCubePeriod = 10.f;  // seconds, at 60 frames each
+        DirectX::XMFLOAT3 movingCubeAlbedo = { 0.1f, 0.5f, 0.1f };
+        DirectX::XMFLOAT3 movingCubeEmissive = { 0.f, 3.f, 0.f };
+
+        // An open world test: the scene's instances copied over a tile x tile grid on the ground plane (the copies are
+        // instances, like the moving cube's, but still: cluster LOD probe rays and hardware ray tracing see them all)
+        uint32_t tile = 1;
+        uint32_t scatter = 0;                  // the dense scene test: this many small cubes across the scene, each an instance
+        float rotate = 0.f;                    // the rotation test: every instance turned this many degrees about the vertical through the origin
+        bool rotateRandom = false;             // instead: each tile copy and scattered cube about its own centre, by its own angle and axis
+        float scatterRest = 0.f;               // seconds the moving ones rest between stretches of moving (0: they never rest); at rest they are merged into the static scene
+        float streamRadius = 0.f;              // tile copies and scattered objects farther than this from the camera are streamed out (0: all are loaded)
+        float scatterMoving = 0.f;             // the fraction of them that move
+        float tileSpacing = 0.f;               // world units between copies; 0: the scene's extent and a tenth
+
         std::vector<Camera> cameras;
         std::vector<Light> lights;
     };
@@ -212,6 +254,32 @@ namespace Configs
         int         width = 1280;
         int         height = 720;
         bool        vsync = true;
+        bool        softwareRT = false;     // trace with the TinyBVH compute path instead of DXR
+        bool        softwareProxy = true;  // software probe rays trace a meshoptimizer-simplified proxy with baked vertex albedo
+        bool        softwareClusters = true; // software probe rays trace a cluster LOD cut, its one BVH rebuilt on a worker thread
+        float       clusterError = 4.0f;      // cluster LOD: the largest error kept, over the distance from the camera
+        uint32_t    clusterTriangles = 128;
+        bool        clusterMergePrimitives = true; // cluster LOD: one DAG a mesh, across its primitives (Nanite); false: a DAG a primitive   // cluster LOD: triangles a cluster (meshoptimizer clusterlod, at most 256)
+        bool        dx11Compatible = true;     // cluster LOD probe rays use fixed bindings and baked attributes only (Direct3D 11 class); 0: the bindless Direct3D 12 path, which allows clusterBaked=0 and clusterAlpha=0
+        bool        clusterBaked = true;       // cluster LOD hits are shaded from attributes baked per cluster triangle: no textures at trace time
+        uint32_t    clusterAlpha = 1;          // cluster LOD alpha tested triangles: 0 texture alpha test, 1 dithered baked coverage, 2 opaque at half coverage (1 and 2 need clusterBaked)
+        uint32_t    clusterInstanceMaxClusters = 256; // cluster LOD: meshes up to this size get moving-instance BLASes at load
+        float       clusterJumpDistance = 16.f;       // cluster LOD: a camera move over this in a frame is a teleport
+        uint32_t    clusterRebuildCooldown = 30; // cluster LOD: frames before a cell is rebuilt again only for instances that came to rest in it or left it
+        float       clusterOwnSize = 8.f;      // cluster LOD: instances this large (diameter, world units) get their own object space BVH; smaller ones merge by grid cell
+        float       clusterCellSize = 64.f;    // cluster LOD: the grid the static scene's cut is split over, world units
+        uint32_t    clusterArenaTris = 1000000; // cluster LOD: triangles the cells' arena has room for
+        float       instanceCullSize = 0.004f; // software RT: skip instances whose bounding radius is under this times their distance from the camera (emissive ones excepted); 0: off
+        bool        clusterInstanceLod = true; // cluster LOD: moving instances trace a LOD BLAS picked by their distance (off: full detail)
+        float       proxyError = 0.05f;     // proxy simplification: the largest geometric error, in world units
+        float       proxyRatio = 0.f;       // proxy simplification: stop at this share of the triangles (0: only the error limits it)
+        bool        proxySloppy = false;    // proxy simplification: meshopt_simplifySloppy (ignores topology; much coarser)
+        bool        proxyRebake = false;    // rebake the proxy's vertex albedo every frame (to time the bake)
+        float       proxyCull = 12.f;         // > 0: cull-only proxy levels: pieces smaller than this x the level error are dropped, the rest kept exactly
+        bool        proxyBlueNoise = true;
+        bool        proxyBakeFootprint = true; // vertex albedo bake: footprint filtered samples on an adaptive grid (else 8 x 8 at the probe rays' mip)  // dithered alpha: blue noise thresholds (else hashed white noise)
+        bool        proxyAlphaDither = true; // alpha tested proxy triangles keep their size and are hit with their baked coverage as probability (else shrunk to it, opaque); used at load
+        int         rtDebugView = 0;        // 0: off, 1: albedo, 2: triangles, 3: sun shadow, 4/5: cluster LOD levels/clusters (the probe rays' scene)
         bool        fullscreen = false;
         bool        showUI = true;
         bool        showPerf = false;
@@ -243,4 +311,6 @@ namespace Configs
 
     bool ParseCommandLine(const std::vector<std::string>& arguments, Config& config, std::ofstream& log);
     bool Load(Config& config, std::ofstream& log);
+    void ExpandDDGICascades(Config& config);
+    uint32_t ActiveDDGICascades(const Config& config);
 }

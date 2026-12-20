@@ -72,6 +72,9 @@ file(GLOB TEST_HARNESS_INCLUDE_D3D12
 
 file(GLOB TEST_HARNESS_SOURCE_D3D12
     "src/Direct3D12.cpp"
+    "src/SoftwareRT_D3D12.cpp"
+    "src/ClusterBVH_D3D12.cpp"
+    "../../thirdparty/meshoptimizer/src/*.cpp"
 )
 
 file(GLOB TEST_HARNESS_INCLUDE_VULKAN
@@ -381,6 +384,14 @@ if(RTXGI_API_D3D12_ENABLE)
     # Add compiler definitions
     target_compile_definitions(${TARGET_EXE} PRIVATE API_D3D12)
 
+    if(MINGW)
+        # MinGW-w64 cross-build (cmake/mingw.cmake): imgui's D3D12 backend needs the GUIDs D3D12Compat.h
+        # brings in, and D3DCompile; the entry point is wWinMain.
+        set_source_files_properties(${ROOT_DIR}/thirdparty/imgui/backends/imgui_impl_dx12.cpp PROPERTIES COMPILE_OPTIONS "-include;rtxgi/D3D12Compat.h")
+        target_link_libraries(${TARGET_EXE} d3dcompiler)
+        target_link_options(${TARGET_EXE} PRIVATE -municode)
+    endif()
+
     # Set the binary output directory
     set_target_properties(${TARGET_EXE} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ../bin/d3d12/$<CONFIG>)
 
@@ -568,7 +579,7 @@ if(WIN32 AND RTXGI_API_D3D12_ENABLE)
     if(NOT RTXGI_STATIC_LIB)
         add_custom_command( TARGET TestHarness-D3D12 POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RTXGI_SDK_D3D12_BINARY} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/d3d12/$<CONFIG>/
-            COMMAND if $<CONFIG:Debug> neq 0 (${CMAKE_COMMAND} -E copy_if_different ${RTXGI_SDK_D3D12_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/d3d12/$<CONFIG>/)
+            COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Debug>,copy_if_different,true> ${RTXGI_SDK_D3D12_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/d3d12/$<CONFIG>/
         )
     endif()
 
@@ -583,8 +594,8 @@ if(WIN32 AND RTXGI_API_D3D12_ENABLE)
 
     # Copy symbols for debug builds
     add_custom_command( TARGET TestHarness-D3D12 POST_BUILD
-        COMMAND if $<CONFIG:Debug> neq 0 (${CMAKE_COMMAND} -E copy_if_different ${D3D12CORE_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/d3d12/$<CONFIG>/D3D12/)
-        COMMAND if $<CONFIG:Debug> neq 0 (${CMAKE_COMMAND} -E copy_if_different ${D3D12_SDKLAYERS_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/d3d12/$<CONFIG>/D3D12/)
+        COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Debug>,copy_if_different,true> ${D3D12CORE_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/d3d12/$<CONFIG>/D3D12/
+        COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Debug>,copy_if_different,true> ${D3D12_SDKLAYERS_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/d3d12/$<CONFIG>/D3D12/
     )
 
     # Copy logo image to the working directories
@@ -599,7 +610,7 @@ if(WIN32 AND RTXGI_API_VULKAN_ENABLE)
     if(NOT RTXGI_STATIC_LIB)
         add_custom_command( TARGET TestHarness-VK POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RTXGI_SDK_VK_BINARY} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vulkan/$<CONFIG>
-            COMMAND if $<CONFIG:Debug> neq 0 (${CMAKE_COMMAND} -E copy_if_different ${RTXGI_SDK_VK_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vulkan/$<CONFIG>)
+            COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Debug>,copy_if_different,true> ${RTXGI_SDK_VK_SYMBOLS} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vulkan/$<CONFIG>
         )
     endif()
 

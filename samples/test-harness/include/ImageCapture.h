@@ -16,6 +16,7 @@
 #if defined(_WIN32) || defined(WIN32)
 #include <wincodec.h>
 #include <d3d12.h>
+#include "rtxgi/D3D12Compat.h"
 #include <vector>
 #endif
 

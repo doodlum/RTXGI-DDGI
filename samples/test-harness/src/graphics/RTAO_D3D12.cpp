@@ -127,6 +127,12 @@ namespace Graphics
                     &resources.rtpsoInfo),
                     "create RTAO RTPSO!\n", log);
 
+                // The same ray generation shader as a compute shader, for software ray tracing
+                CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders, 8, 8, resources.swCS, &resources.swPSO), "create RTAO software ray tracing PSO!\n", log);
+                CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders.rgs, resources.rtShaders.rgs.filepath, resources.rtShaders.rgs.entryPoint,
+                    L"SWProxyCHS", L"SWProxyDitherAHS", resources.rtShaders.miss.entryPoint, 8, 8, resources.swProxyCS, &resources.swProxyPSO,
+                    { { L"SW_PROXY", L"1" }, { L"SW_PRIMARY_CHS", resources.rtShaders.hitGroups[0].chs.entryPoint } }), "create RTAO proxy PSO!\n", log);
+
             #ifdef GFX_NAME_OBJECTS
                 resources.rtpso->SetName(L"RTAO RTPSO");
             #endif
@@ -201,7 +207,7 @@ namespace Graphics
 
                 // Entry 0: Ray Generation Shader and descriptor heap pointer
                 memcpy(pData, resources.rtpsoInfo->GetShaderIdentifier(resources.rtShaders.rgs.exportName.c_str()), shaderIdSize);
-                *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart();
+                *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = rtxgi::HeapStartGPU(d3dResources.srvDescHeap);
                 resources.shaderTableRGSStartAddress = resources.shaderTable->GetGPUVirtualAddress();
 
                 // Entry 1: Miss Shader
@@ -215,8 +221,8 @@ namespace Graphics
                 {
                     pData += resources.shaderTableRecordSize;
                     memcpy(pData, resources.rtpsoInfo->GetShaderIdentifier(resources.rtShaders.hitGroups[hitGroupIndex].exportName), shaderIdSize);
-                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart();
-                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize + 8) = d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart();
+                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = rtxgi::HeapStartGPU(d3dResources.srvDescHeap);
+                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize + 8) = rtxgi::HeapStartGPU(d3dResources.samplerDescHeap);
                 }
                 resources.shaderTableHitGroupTableStartAddress = resources.shaderTableMissTableStartAddress + resources.shaderTableMissTableSize;
                 resources.shaderTableHitGroupTableSize = static_cast<uint32_t>(resources.rtShaders.hitGroups.size()) * resources.shaderTableRecordSize;
@@ -357,8 +363,8 @@ namespace Graphics
 
                     // Set the root parameter descriptor tables
                 #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_RESOURCE_ARRAYS
-                    d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart());
-                    d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart());
+                    d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, rtxgi::HeapStartGPU(d3dResources.samplerDescHeap));
+                    d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, rtxgi::HeapStartGPU(d3dResources.srvDescHeap));
                 #endif
 
                     // Dispatch rays
@@ -379,10 +385,13 @@ namespace Graphics
                     desc.Depth = 1;
 
                     // Set the PSO
-                    d3d.cmdList[d3d.frameIndex]->SetPipelineState1(resources.rtpso);
+                    if (!d3d.softwareRT) d3d.cmdList[d3d.frameIndex]->SetPipelineState1(resources.rtpso);
 
                     // Dispatch rays
-                    d3d.cmdList[d3d.frameIndex]->DispatchRays(&desc);
+                    if (d3d.softwareRT && d3d.softwareProxy && d3dResources.swProxyState == 2)
+                        DispatchSoftwareRays(d3d, d3dResources, resources.swProxyPSO, desc.Width, desc.Height, desc.Depth, 8, 8, d3dResources.swProxyNodesIndex);
+                    else if (d3d.softwareRT) DispatchSoftwareRays(d3d, d3dResources, resources.swPSO, desc.Width, desc.Height, desc.Depth, 8, 8);
+                    else d3d.cmdList[d3d.frameIndex]->DispatchRays(&desc);
 
                     D3D12_RESOURCE_BARRIER barrier = {};
                     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -425,6 +434,10 @@ namespace Graphics
                 resources.filterCS.Release();
                 resources.rtShaders.Release();
 
+                SAFE_RELEASE(resources.swProxyPSO);
+                resources.swProxyCS.Release();
+                SAFE_RELEASE(resources.swPSO);
+                resources.swCS.Release();
                 SAFE_RELEASE(resources.rtpso);
                 SAFE_RELEASE(resources.rtpsoInfo);
                 SAFE_RELEASE(resources.filterPSO);

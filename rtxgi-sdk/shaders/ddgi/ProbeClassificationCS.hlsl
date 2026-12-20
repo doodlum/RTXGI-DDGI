@@ -73,6 +73,18 @@
         RWTexture2DArray<float4> RWTex2DArray[] RWTEX2DARRAY_REG_DECL;
 
     #endif
+#elif RTXGI_DDGI_SM50_FIXED
+
+    // Shader Model 5.0: fixed registers. ProbeDataRead is a copy of ProbeData made before the pass.
+    StructuredBuffer<DDGIVolumeDescGPUPacked> DDGIVolumes : register(t0);
+    Texture2DArray<float4> RayData : register(t1);
+    Texture2DArray<float4> ProbeDataRead : register(t2);
+    #if RTXGI_DDGI_SM50_SCHEDULE
+    // The per-probe schedule (DDGIVolumeResourceIndices::probeScheduleUAVIndex's texture)
+    Texture2DArray<uint4> ProbeSchedule : register(t4); // (a UINT format: its mode and generation are integers)
+    #endif
+    RWTexture2DArray<float4> ProbeData : register(u0);
+
 #else
 
     // DDGIVolume constants structured buffer
@@ -88,6 +100,20 @@
     RWTexture2DArray<float4> ProbeData PROBE_DATA_REG_DECL;
 
 #endif // RTXGI_DDGI_BINDLESS_RESOURCES
+
+#if !RTXGI_DDGI_SM50_FIXED
+// What the pass reads of the probe data: the texture it writes (a typed UAV load)
+#define ProbeDataRead ProbeData
+#endif
+
+// Whole texel stores under RTXGI_DDGI_SM50: the part not written is read back
+#if RTXGI_DDGI_SM50
+#define DDGI_STORE_PROBE_OFFSET(coords, value) ProbeData[coords] = float4(value, ProbeDataRead[coords].w)
+#define DDGI_STORE_PROBE_STATE(coords, value) ProbeData[coords] = float4(ProbeDataRead[coords].xyz, value)
+#else
+#define DDGI_STORE_PROBE_OFFSET(coords, value) ProbeData[coords].xyz = value
+#define DDGI_STORE_PROBE_STATE(coords, value) ProbeData[coords].w = value
+#endif
 
 [numthreads(32, 1, 1)]
 void DDGIProbeClassificationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
@@ -131,6 +157,37 @@ void DDGIProbeClassificationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
     #endif
 #endif
 
+    // A probe a scroll brings in starts over: the offset (and state) it holds are those of the probe that left, at the
+    // volume's other side (blending clears its irradiance and distance the same way)
+    if (IsVolumeMovementScrolling(volume))
+    {
+        int3 scrolledCoords = DDGIGetProbeCoords(probeIndex, volume);
+        if (DDGIClearScrolledPlane(scrolledCoords, 0, volume) || DDGIClearScrolledPlane(scrolledCoords, 1, volume) || DDGIClearScrolledPlane(scrolledCoords, 2, volume))
+        {
+            DDGI_STORE_PROBE_STATE(DDGIGetProbeTexelCoords(probeIndex, volume), RTXGI_DDGI_PROBE_STATE_ACTIVE);
+            return;
+        }
+    }
+
+    // Per-probe scheduling: only a probe whose rays were traced this frame has new distances to work from
+#if RTXGI_DDGI_BINDLESS_RESOURCES
+    if (resourceIndices.probeScheduleUAVIndex != 0xFFFFFFFF)
+    {
+    #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_DESCRIPTOR_HEAP
+        RWTexture2DArray<float4> ProbeSchedule = ResourceDescriptorHeap[resourceIndices.probeScheduleUAVIndex];
+    #else
+        RWTexture2DArray<float4> ProbeSchedule = RWTex2DArray[resourceIndices.probeScheduleUAVIndex];
+    #endif
+        uint schedule = asuint(ProbeSchedule[DDGIGetProbeTexelCoords(probeIndex, volume)].x);
+        if (schedule != RTXGI_DDGI_PROBE_SCHEDULE_TRACE && schedule != RTXGI_DDGI_PROBE_SCHEDULE_NEW) return;
+    }
+#elif RTXGI_DDGI_SM50_FIXED && RTXGI_DDGI_SM50_SCHEDULE
+    {
+        uint schedule = ProbeSchedule[DDGIGetProbeTexelCoords(probeIndex, volume)].x;
+        if (schedule != RTXGI_DDGI_PROBE_SCHEDULE_TRACE && schedule != RTXGI_DDGI_PROBE_SCHEDULE_NEW) return;
+    }
+#endif
+
     // Get the number of ray samples to inspect
     int numRays = min(volume.probeNumRays, RTXGI_DDGI_NUM_FIXED_RAYS);
 
@@ -157,13 +214,13 @@ void DDGIProbeClassificationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
     // Early out: number of backface hits has been exceeded. The probe is probably inside geometry.
     if(((float)backfaceCount / (float)RTXGI_DDGI_NUM_FIXED_RAYS) > volume.probeFixedRayBackfaceThreshold)
     {
-        ProbeData[outputCoords].w = RTXGI_DDGI_PROBE_STATE_INACTIVE;
+        DDGI_STORE_PROBE_STATE(outputCoords, RTXGI_DDGI_PROBE_STATE_INACTIVE);
         return;
     }
 
     // Get the world space position of the probe
     int3 probeCoords = DDGIGetProbeCoords(probeIndex, volume);
-    float3 probeWorldPosition = DDGIGetProbeWorldPosition(probeCoords, volume, ProbeData);
+    float3 probeWorldPosition = DDGIGetProbeWorldPosition(probeCoords, volume, ProbeDataRead);
 
     // Determine if there is nearby geometry in the probe's voxel.
     // Iterate over the probe rays and compare ray hit distances with
@@ -206,12 +263,12 @@ void DDGIProbeClassificationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
         // If the hit distance is less than the closest plane intersection, the probe should be active
         if(hitDistances[rayIndex] <= maxDistance)
         {
-            ProbeData[outputCoords].w = RTXGI_DDGI_PROBE_STATE_ACTIVE;
+            DDGI_STORE_PROBE_STATE(outputCoords, RTXGI_DDGI_PROBE_STATE_ACTIVE);
             return;
         }
     }
 
-    ProbeData[outputCoords].w = RTXGI_DDGI_PROBE_STATE_INACTIVE;
+    DDGI_STORE_PROBE_STATE(outputCoords, RTXGI_DDGI_PROBE_STATE_INACTIVE);
 }
 
 
@@ -253,5 +310,5 @@ void DDGIProbeClassificationResetCS(uint3 DispatchThreadID : SV_DispatchThreadID
     uint3 outputCoords = DDGIGetProbeTexelCoords(DispatchThreadID.x, volume);
 
     // Set all probes to active
-    ProbeData[outputCoords].w = RTXGI_DDGI_PROBE_STATE_ACTIVE;
+    DDGI_STORE_PROBE_STATE(outputCoords, RTXGI_DDGI_PROBE_STATE_ACTIVE);
 }

@@ -1,3 +1,4 @@
+#include <cstdio>
 /*
 * Copyright (c) 2019-2023, NVIDIA CORPORATION.  All rights reserved.
 *
@@ -187,6 +188,7 @@ namespace Shaders
 
                 std::string errorMsg = "Shader Compiler Error:\n";
                 errorMsg.append(log.data());
+                fprintf(stderr, "%s\n", errorMsg.c_str()); // also in the console, for unattended runs
 
                 // Spawn a pop-up that displays the compilation errors and retry dialog
                 if (Graphics::UI::MessageRetryBox(errorMsg.c_str()))

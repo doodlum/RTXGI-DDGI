@@ -383,6 +383,41 @@ namespace Graphics
                     ImGui::SameLine(); AddQuestionMark("Enable or disable vertical sync");
                 }
 
+            #if defined(API_D3D12)
+                // Software ray tracing
+                {
+                    ImGui::Checkbox("Software Ray Tracing", &gfx.softwareRT);
+                    ImGui::SameLine(); AddQuestionMark("Trace rays with a TinyBVH CWBVH8 in compute shaders instead of DXR");
+                    if (gfx.softwareRT)
+                    {
+                        ImGui::Checkbox("Simplified Proxy Probe Rays", &gfx.softwareProxy);
+                        ImGui::SliderFloat("Small Instance Cull", &gfx.instanceCullSize, 0.0f, 0.05f, "%.4f");
+                        ImGui::SameLine(); AddQuestionMark("Software rays skip an instance whose bounding radius is under this fraction of its distance from the camera (emissive instances are kept). 0: off.");
+                        ImGui::Text("Instances: %u (%u culled), top level %.2f ms/frame", gfx.instCount, gfx.instCulled, gfx.instTopMs);
+                        ImGui::Checkbox("Cluster LOD Probe Rays", &gfx.softwareClusters);
+                        if (gfx.softwareClusters)
+                        {
+                            ImGui::SliderFloat("Cluster LOD Error", &gfx.clusterError, 0.0f, 4.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+                        }
+                        ImGui::SameLine(); AddQuestionMark("DDGI probe rays (and their shadow rays) trace a meshoptimizer-simplified copy of the scene with albedo baked into its vertices; alpha tested triangles are shrunk to their coverage and traced as opaque. Its quality is set in the config (app.proxyError, app.proxyRatio, app.proxySloppy)");
+                        if (gfx.proxyTris > 0)
+                        {
+                            ImGui::Text("Proxy BVH: %u triangles (scene: %u), by level:", gfx.proxyTris, gfx.proxySourceTris);
+                            std::string levels;
+                            for (UINT level = 0; level < gfx.proxyLevels && level < 6; level++) levels += (level ? ", " : "") + std::to_string(gfx.proxyLevelTris[level]);
+                            ImGui::Text("  %s", levels.c_str());
+                        }
+                        if (ImGui::Button("Rebake Proxy Albedo")) gfx.proxyRebakeOnce = true;
+                        ImGui::SameLine();
+                        ImGui::Checkbox("Every Frame", &gfx.proxyRebake);
+
+                        const char* views[] = { "Off", "Albedo", "Triangles", "Sun Shadow", "Cluster LOD Levels", "Cluster LOD Clusters", "Traversal Cost" };
+                        ImGui::Combo("Ray Tracing View", &gfx.rtDebugView, views, IM_ARRAYSIZE(views));
+                        ImGui::SameLine(); AddQuestionMark("Camera rays through the scene the probe rays trace now (the cluster LOD cut, the simplified proxy or the full TinyBVH), unlit: the albedo they see, a colour per triangle, or the sun's shadow. The cluster LOD views colour the cut by LOD level (red the original triangles, then yellow, green, cyan, blue, purple, pink, white) or by cluster");
+                    }
+                }
+            #endif
+
                 // Fullscreen
                 {
                     bool windowed = !static_cast<bool>(gfx.fullscreen);
@@ -737,6 +772,38 @@ namespace Graphics
                     config.pathTrace.enabled = false;
                 }
 
+                if (config.ddgi.enabled && config.ddgi.cascadeCount > 0)
+                {
+                    if (ImGui::Checkbox("Camera Cascades", &config.ddgi.cascadesEnabled)) config.ddgi.rebuild = true;
+                    ImGui::SameLine(); AddQuestionMark("On: the camera-centred DDGI cascades (ddgi.cascades.*). Off: the config file's own volumes, as in the original sample. Switching recreates the volumes, so their probes start over.");
+                }
+
+                if (config.ddgi.enabled && !config.ddgi.volumes.empty())
+                {
+                    bool unbiased = config.ddgi.volumes[0].unbiasedBlend;
+                    if (ImGui::Checkbox("Unbiased Probe Blending", &unbiased))
+                    {
+                        for (auto* list : { &config.ddgi.volumes, &config.ddgi.configuredVolumes })
+                            for (Configs::DDGIVolume& v : *list) v.unbiasedBlend = unbiased;
+                        config.ddgi.rebuild = true;
+                    }
+                    ImGui::SameLine(); AddQuestionMark("Probe blending without the original's bias to dark (ddgi.volume.N.unbiasedBlend): the history blended in linear space, and the large change, brightness clamp and smallest step rules applied either way. Recreates the volumes.");
+                }
+
+                if (config.ddgi.enabled)
+                {
+                    ImGui::Checkbox("Prioritised Probe Updates (AC)", &config.ddgi.acProbeUpdates);
+                    ImGui::SameLine(); AddQuestionMark("Assassin's Creed style probe selection (ddgi.ac.*): a budget of probes a frame over every volume. New probes (scrolled in, or never traced) all updated, over the budget if need be, then of the rest a share traced (the probe's hits cached) and the others lit again from their cached hits, both round robin from the biggest cascade. A probe's hysteresis follows the frames since its last update.");
+                    if (config.ddgi.acProbeUpdates)
+                    {
+                        int budget = static_cast<int>(config.ddgi.acProbeBudget);
+                        if (ImGui::SliderInt("Probes / Frame", &budget, 64, 4096)) config.ddgi.acProbeBudget = static_cast<uint32_t>(budget);
+                        ImGui::SliderFloat("Traced Share", &config.ddgi.acTraceShare, 0.f, 1.f, "%.2f");
+                        int newTraces = static_cast<int>(config.ddgi.acNewTraces);
+                        if (ImGui::SliderInt("New Probe Traces", &newTraces, 1, 8)) config.ddgi.acNewTraces = static_cast<uint32_t>(newTraces);
+                    }
+                }
+
                 if (config.ddgi.enabled && volumes.size() > 0)
                 {
                     if (ImGui::Checkbox("Insert Performance Markers##ddgi-perf-markers", &config.ddgi.insertPerfMarkers))
@@ -750,6 +817,7 @@ namespace Graphics
                         ImGui::Checkbox("Shader Execution Reordering", &config.ddgi.shaderExecutionReordering);
                         ImGui::SameLine(); AddQuestionMark("Enable or disable shader execution reordering (RTX 4000 series)");
                     }
+
 
                     ImGui::Checkbox("Show Indirect Lighting", &config.ddgi.showIndirect);
                     ImGui::SameLine(); AddQuestionMark("Show only the indirect lighting contribution. Press '2' on the keyboard for a shortcut.");

@@ -211,6 +211,23 @@ namespace Configs
         std::string data;
         PARSE_CHECK(Extract(rhs, data), lineNumber, log);
 
+        if (tokens[1].compare("ac") == 0)
+        {
+            if (tokens[2].compare("enabled") == 0) { Store(data, config.ddgi.acProbeUpdates); return true; }
+            if (tokens[2].compare("budget") == 0) { Store(data, config.ddgi.acProbeBudget); return true; }
+            if (tokens[2].compare("traceShare") == 0) { Store(data, config.ddgi.acTraceShare); return true; }
+            if (tokens[2].compare("newTraces") == 0) { Store(data, config.ddgi.acNewTraces); return true; }
+        }
+        if (tokens[1].compare("cascades") == 0)
+        {
+            if (tokens[2].compare("count") == 0) { Store(data, config.ddgi.cascadeCount); return true; }
+            if (tokens[2].compare("enabled") == 0) { Store(data, config.ddgi.cascadesEnabled); return true; }
+            if (tokens[2].compare("probeCounts") == 0) { StoreWorldCounts(data, config.ddgi.cascadeProbeCounts); return true; }
+            if (tokens[2].compare("probeSpacing") == 0) { Store(data, config.ddgi.cascadeProbeSpacing); return true; }
+            if (tokens[2].compare("rayLength") == 0) { Store(data, config.ddgi.cascadeRayLength); return true; }
+            if (tokens[2].compare("timeSliced") == 0) { Store(data, config.ddgi.cascadeTimeSliced); return true; }
+        }
+
         if (tokens[1].compare("volume") == 0)
         {
             int volumeIndex = stoi(tokens[2]);
@@ -229,6 +246,7 @@ namespace Configs
             if (tokens[3].compare("probeNumIrradianceTexels") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeNumIrradianceTexels); return true; }
             if (tokens[3].compare("probeNumDistanceTexels") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeNumDistanceTexels); return true; }
             if (tokens[3].compare("probeHysteresis") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeHysteresis); return true; }
+            if (tokens[3].compare("unbiasedBlend") == 0) { Store(data, config.ddgi.volumes[volumeIndex].unbiasedBlend); return true; }
             if (tokens[3].compare("probeNormalBias") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeNormalBias); return true; }
             if (tokens[3].compare("probeViewBias") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeViewBias); return true; }
             if (tokens[3].compare("probeMaxRayDistance") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeMaxRayDistance); return true; }
@@ -455,6 +473,26 @@ namespace Configs
         std::string data;
         PARSE_CHECK(Extract(rhs, data), lineNumber, log);
 
+        // The moving test cube
+        if (tokens.size() == 2 && tokens[1].compare("tile") == 0) { Store(data, config.scene.tile); return true; }
+        if (tokens.size() == 2 && tokens[1].compare("scatter") == 0) { Store(data, config.scene.scatter); return true; }
+        if (tokens.size() == 2 && tokens[1].compare("scatterRest") == 0) { Store(data, config.scene.scatterRest); return true; }
+        if (tokens.size() == 2 && tokens[1].compare("streamRadius") == 0) { Store(data, config.scene.streamRadius); return true; }
+        if (tokens.size() == 2 && tokens[1].compare("rotate") == 0) { Store(data, config.scene.rotate); return true; }
+        if (tokens.size() == 2 && tokens[1].compare("rotateRandom") == 0) { Store(data, config.scene.rotateRandom); return true; }
+        if (tokens.size() == 2 && tokens[1].compare("scatterMoving") == 0) { Store(data, config.scene.scatterMoving); return true; }
+        if (tokens.size() == 2 && tokens[1].compare("tileSpacing") == 0) { Store(data, config.scene.tileSpacing); return true; }
+        if (tokens.size() == 3 && tokens[1].compare("movingCube") == 0)
+        {
+            if (tokens[2].compare("enabled") == 0) { Store(data, config.scene.movingCube); return true; }
+            if (tokens[2].compare("center") == 0) { StoreWorldVector(data, config.scene.movingCubeCenter); return true; }
+            if (tokens[2].compare("size") == 0) { Store(data, config.scene.movingCubeSize); return true; }
+            if (tokens[2].compare("travel") == 0) { StoreWorldVector(data, config.scene.movingCubeTravel); return true; }
+            if (tokens[2].compare("period") == 0) { Store(data, config.scene.movingCubePeriod); return true; }
+            if (tokens[2].compare("albedo") == 0) { Store(data, config.scene.movingCubeAlbedo); return true; }
+            if (tokens[2].compare("emissive") == 0) { Store(data, config.scene.movingCubeEmissive); return true; }
+        }
+
         // Scene configs
         if (tokens.size() == 2)
         {
@@ -540,6 +578,33 @@ namespace Configs
         if (tokens[1].compare("width") == 0) { Store(data, config.app.width); return true; }
         if (tokens[1].compare("height") == 0) { Store(data, config.app.height); return true; }
         if (tokens[1].compare("vsync") == 0) { Store(data, config.app.vsync); return true; }
+        if (tokens[1].compare("softwareRT") == 0) { Store(data, config.app.softwareRT); return true; }
+        if (tokens[1].compare("softwareProxy") == 0) { Store(data, config.app.softwareProxy); return true; }
+        if (tokens[1].compare("softwareClusters") == 0) { Store(data, config.app.softwareClusters); return true; }
+        if (tokens[1].compare("clusterMergePrimitives") == 0) { Store(data, config.app.clusterMergePrimitives); return true; }
+        if (tokens[1].compare("clusterTriangles") == 0) { Store(data, config.app.clusterTriangles); return true; }
+        if (tokens[1].compare("showPerf") == 0) { Store(data, config.app.showPerf); return true; }
+        if (tokens[1].compare("dx11Compatible") == 0) { Store(data, config.app.dx11Compatible); return true; }
+        if (tokens[1].compare("clusterBaked") == 0) { Store(data, config.app.clusterBaked); return true; }
+        if (tokens[1].compare("clusterAlpha") == 0) { Store(data, config.app.clusterAlpha); return true; }
+        if (tokens[1].compare("clusterInstanceMaxClusters") == 0) { Store(data, config.app.clusterInstanceMaxClusters); return true; }
+        if (tokens[1].compare("clusterJumpDistance") == 0) { Store(data, config.app.clusterJumpDistance); return true; }
+        if (tokens[1].compare("clusterRebuildCooldown") == 0) { Store(data, config.app.clusterRebuildCooldown); return true; }
+        if (tokens[1].compare("clusterOwnSize") == 0) { Store(data, config.app.clusterOwnSize); return true; }
+        if (tokens[1].compare("clusterCellSize") == 0) { Store(data, config.app.clusterCellSize); return true; }
+        if (tokens[1].compare("clusterArenaTris") == 0) { Store(data, config.app.clusterArenaTris); return true; }
+        if (tokens[1].compare("instanceCullSize") == 0) { Store(data, config.app.instanceCullSize); return true; }
+        if (tokens[1].compare("clusterInstanceLod") == 0) { Store(data, config.app.clusterInstanceLod); return true; }
+        if (tokens[1].compare("clusterError") == 0) { Store(data, config.app.clusterError); return true; }
+        if (tokens[1].compare("proxyError") == 0) { Store(data, config.app.proxyError); return true; }
+        if (tokens[1].compare("proxyRatio") == 0) { Store(data, config.app.proxyRatio); return true; }
+        if (tokens[1].compare("proxySloppy") == 0) { Store(data, config.app.proxySloppy); return true; }
+        if (tokens[1].compare("proxyRebake") == 0) { Store(data, config.app.proxyRebake); return true; }
+        if (tokens[1].compare("proxyAlphaDither") == 0) { Store(data, config.app.proxyAlphaDither); return true; }
+        if (tokens[1].compare("proxyBakeFootprint") == 0) { Store(data, config.app.proxyBakeFootprint); return true; }
+        if (tokens[1].compare("proxyBlueNoise") == 0) { Store(data, config.app.proxyBlueNoise); return true; }
+        if (tokens[1].compare("proxyCull") == 0) { Store(data, config.app.proxyCull); return true; }
+        if (tokens[1].compare("rtDebugView") == 0) { Store(data, config.app.rtDebugView); return true; }
         if (tokens[1].compare("fullscreen") == 0) { Store(data, config.app.fullscreen); return true; }
         if (tokens[1].compare("showUI") == 0) { Store(data, config.app.showUI); return true; }
         if (tokens[1].compare("root") == 0)
@@ -650,6 +715,65 @@ namespace Configs
     }
 
     /**
+     * Replace the configured DDGI volumes with camera-centred cascades (ddgi.cascades.*), if asked for.
+     * Volume 0 is the template: its rays, texels, hysteresis, thresholds and features carry over.
+     * Spacing doubles per cascade, and the distances that go with it (ray length, biases) scale with it.
+     */
+    void ExpandDDGICascades(Config& config)
+    {
+        const uint32_t maxVolumes = 6; // MAX_DDGIVOLUMES, Graphics.h
+        const uint32_t count = (std::min)(config.ddgi.cascadeCount, maxVolumes);
+        config.ddgi.cascadeCount = count;
+        // Keep the config file's volumes, to switch back to them
+        if (config.ddgi.configuredVolumes.empty()) config.ddgi.configuredVolumes = config.ddgi.volumes;
+        if (count == 0 || config.ddgi.configuredVolumes.empty()) return;
+        if (!config.ddgi.cascadesEnabled)
+        {
+            config.ddgi.volumes = config.ddgi.configuredVolumes;
+            config.ddgi.selectedVolume = 0;
+            return;
+        }
+
+        const DDGIVolume tmpl = config.ddgi.configuredVolumes[0];
+        DirectX::XMFLOAT3 center = config.scene.cameras.empty() ? tmpl.origin : config.scene.cameras[0].position;
+        config.ddgi.cascadeAnchor = center;
+        config.ddgi.volumes.clear();
+        for (uint32_t cascade = 0; cascade < count; cascade++)
+        {
+            const float scale = static_cast<float>(1u << cascade);
+            const float spacing = config.ddgi.cascadeProbeSpacing * scale;
+            const DirectX::XMINT3 counts = config.ddgi.cascadeProbeCounts;
+            DDGIVolume volume = tmpl;
+            volume.name = "Cascade " + std::to_string(cascade);
+            volume.index = cascade;
+            volume.rngSeed = tmpl.rngSeed + cascade;
+            volume.origin = center;
+            volume.probeCounts = counts;
+            volume.probeSpacing = { spacing, spacing, spacing };
+            volume.infiniteScrollingEnabled = true;
+            // Rays reach across the cascade (times ddgi.cascades.rayLength); the coarser cascades cover what lies
+            // beyond: a ray that ends without a hit takes their irradiance there (ProbeTraceRGS.hlsl). The coarsest
+            // cascade's rays always reach across it: past their end is the sky.
+            volume.probeMaxRayDistance = spacing * static_cast<float>((std::max)(counts.x, (std::max)(counts.y, counts.z)));
+            // (not under 4 probe spacings: probe blending keeps distances up to 2.6 spacings, and a ray that ends
+            // short of that would store open space where there may be a wall)
+            if (cascade + 1 < count) volume.probeMaxRayDistance = (std::max)(volume.probeMaxRayDistance * (std::min)(config.ddgi.cascadeRayLength, 1.f), 4.f * spacing);
+            volume.probeNormalBias = tmpl.probeNormalBias * scale;
+            volume.probeViewBias = tmpl.probeViewBias * scale;
+            volume.probeMinFrontfaceDistance = tmpl.probeMinFrontfaceDistance * scale;
+            volume.probeRadius = tmpl.probeRadius * scale;
+            config.ddgi.volumes.push_back(volume);
+        }
+        config.ddgi.selectedVolume = 0;
+    }
+
+    // The cascades in use: none when they are off and the configured volumes are used
+    uint32_t ActiveDDGICascades(const Config& config)
+    {
+        return config.ddgi.cascadesEnabled ? config.ddgi.cascadeCount : 0u;
+    }
+
+    /**
      * Load and parse the configuration file.
      */
     bool Load(Config& config, std::ofstream& log)
@@ -672,6 +796,7 @@ namespace Configs
 
         // Parse the config file
         CHECK(ParseConfig(buffer, config, log), "parse config file!", log);
+        ExpandDDGICascades(config);
 
         // Delete the config file buffer
         delete[] buffer;

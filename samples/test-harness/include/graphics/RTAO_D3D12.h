@@ -29,6 +29,12 @@ namespace Graphics
                 Shaders::ShaderProgram       filterCS;
 
                 ID3D12StateObject*           rtpso = nullptr;
+
+                Shaders::ShaderProgram       swCS;            // software ray tracing
+
+                ID3D12PipelineState*         swPSO = nullptr;
+                Shaders::ShaderProgram       swProxyCS;       // the same, with its rays tracing the simplified proxy
+                ID3D12PipelineState*         swProxyPSO = nullptr;
                 ID3D12StateObjectProperties* rtpsoInfo = nullptr;
                 ID3D12PipelineState*         filterPSO = nullptr;
 

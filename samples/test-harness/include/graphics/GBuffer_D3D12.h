@@ -25,6 +25,30 @@ namespace Graphics
                 Shaders::ShaderRTPipeline    shaders;
 
                 ID3D12StateObject*           rtpso = nullptr;
+
+                Shaders::ShaderProgram       swCS;            // software ray tracing
+
+                ID3D12PipelineState*         swPSO = nullptr;
+                Shaders::ShaderProgram       swProxyCS;       // the same, with its rays tracing the simplified proxy
+                ID3D12PipelineState*         swProxyPSO = nullptr;
+
+                // Ray tracing debug view (DebugViewRGS.hlsl): through the TinyBVH, and through the proxy
+                Shaders::ShaderProgram       debugCS[3];
+                ID3D12PipelineState*         debugPSO[3] = {}; // TinyBVH, proxy BVH, cluster LOD single BVH
+
+                // Software ray tracing: primary visibility is rasterized (see SWRasterVS/PS in SoftwareRayGen.hlsl)
+                Shaders::ShaderProgram       rasterVS;
+                Shaders::ShaderProgram       rasterPS;
+                ID3D12PipelineState*         rasterPSO = nullptr;
+                Shaders::ShaderProgram       rasterInstanceVS;          // moving instances, with their transforms
+                Shaders::ShaderProgram       rasterInstancePS;
+                ID3D12PipelineState*         rasterInstancePSO = nullptr;
+                ID3D12Resource*              depth = nullptr;
+                ID3D12DescriptorHeap*        dsvHeap = nullptr;
+                ID3D12DescriptorHeap*        rtvHeap = nullptr;
+                ID3D12Resource*              rasterTarget = nullptr;  // the GBufferD the RTV was made for
+                UINT                         rasterWidth = 0;
+                UINT                         rasterHeight = 0;
                 ID3D12StateObjectProperties* rtpsoInfo = nullptr;
 
                 uint32_t                     shaderTableSize = 0;

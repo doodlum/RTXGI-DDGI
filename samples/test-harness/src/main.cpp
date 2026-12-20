@@ -8,7 +8,10 @@
 * license agreement from NVIDIA CORPORATION is strictly prohibited.
 */
 
+#include <chrono>
+#include <algorithm>
 #include "Common.h"
+#include <cstdio>
 #include "Configs.h"
 #include "Scenes.h"
 #include "Inputs.h"
@@ -17,6 +20,7 @@
 #include "UI.h"
 #include "Window.h"
 #include "Benchmark.h"
+#include "imgui.h"
 
 #include "graphics/PathTracing.h"
 #include "graphics/GBuffer.h"
@@ -26,6 +30,23 @@
 #include "graphics/Composite.h"
 
 #include <filesystem>
+#include <algorithm>
+#include <string>
+
+
+// Why a main loop step failed: the D3D12 device's removed reason, if it was removed
+static std::string DeviceRemovedReason(Graphics::Globals& gfx)
+{
+#if defined(API_D3D12)
+    if (gfx.device)
+    {
+        char text[64];
+        snprintf(text, sizeof(text), " (device removed reason 0x%08X)", static_cast<unsigned>(gfx.device->GetDeviceRemovedReason()));
+        return text;
+    }
+#endif
+    return "";
+}
 
 #if _WIN32
 extern "C" { __declspec(dllexport) extern const UINT D3D12SDKVersion = 606; }
@@ -65,6 +86,7 @@ int Run(const std::vector<std::string>& arguments)
 {
     std::ofstream log;
     log.open("log.txt", std::ios::out);
+    log << std::unitbuf; // write through, so a crash leaves the log up to the step that failed
     if (!log.is_open()) return EXIT_FAILURE;
 
     // Global Data Structures
@@ -231,13 +253,13 @@ int Run(const std::vector<std::string>& arguments)
 
         // Move to the next frame and reset the frame's command list
         CPU_TIMESTAMP_BEGIN(resetStat);
-        if (!Graphics::MoveToNextFrame(gfx)) break;
-        if (!Graphics::ResetCmdList(gfx)) break;
+        if (!Graphics::MoveToNextFrame(gfx)) { log << "\nMain loop: Graphics::MoveToNextFrame failed" << DeviceRemovedReason(gfx); break; }
+        if (!Graphics::ResetCmdList(gfx)) { log << "\nMain loop: Graphics::ResetCmdList failed" << DeviceRemovedReason(gfx); break; }
         CPU_TIMESTAMP_ENDANDRESOLVE(resetStat);
 
         CPU_TIMESTAMP_BEGIN(timestampBeginStat);
     #ifdef GFX_PERF_INSTRUMENTATION
-        if (!Graphics::UpdateTimestamps(gfx, gfxResources, perf)) break;
+        if (!Graphics::UpdateTimestamps(gfx, gfxResources, perf)) { log << "\nMain loop: Graphics::UpdateTimestamps failed" << DeviceRemovedReason(gfx); break; }
         Graphics::BeginFrame(gfx, gfxResources, perf);
     #endif
         CPU_TIMESTAMP_ENDANDRESOLVE(timestampBeginStat);
@@ -246,26 +268,52 @@ int Run(const std::vector<std::string>& arguments)
         {
             if (config.pathTrace.reload)
             {
-                if (!Graphics::PathTracing::Reload(gfx, gfxResources, pt, log)) break;
+                if (!Graphics::PathTracing::Reload(gfx, gfxResources, pt, log)) { log << "\nMain loop: Graphics::PathTracing::Reload failed" << DeviceRemovedReason(gfx); break; }
                 config.pathTrace.reload = false;
+            }
+
+            // Switch between the DDGI cascades and the configured volumes: recreate DDGI and its visualizations
+            if (config.ddgi.rebuild)
+            {
+                log << "Switching DDGI to " << (config.ddgi.cascadesEnabled ? "the cascades" : "the configured volumes") << "...";
+                Graphics::WaitForGPU(gfx);
+                // Drop their timing stats: Initialize adds them again
+                Instrumentation::Stat* old[] = { ddgi.cpuStat, ddgi.gpuStat, ddgi.classifyStat, ddgi.rtStat, ddgi.blendStat, ddgi.relocateStat,
+                    ddgi.lightingStat, ddgi.variabilityStat, ddgiVis.cpuStat, ddgiVis.gpuProbeStat, ddgiVis.gpuTextureStat };
+                for (Instrumentation::Stat* stat : old)
+                {
+                    if (!stat) continue;
+                    for (auto* list : { &perf.cpuTimes, &perf.gpuTimes })
+                        list->erase(std::remove(list->begin(), list->end(), stat), list->end());
+                    delete stat;
+                }
+                Graphics::DDGI::Visualizations::Cleanup(gfx, ddgiVis);
+                Graphics::DDGI::Cleanup(gfx, ddgi);
+                ddgiVis = Graphics::DDGI::Visualizations::Resources();
+                ddgi = Graphics::DDGI::Resources();
+                Configs::ExpandDDGICascades(config);
+                if (!Graphics::DDGI::Initialize(gfx, gfxResources, ddgi, config, perf, log)) { log << "\nMain loop: Graphics::DDGI::Initialize failed" << DeviceRemovedReason(gfx); break; }
+                if (!Graphics::DDGI::Visualizations::Initialize(gfx, gfxResources, ddgi, ddgiVis, perf, config, log)) { log << "\nMain loop: Graphics::DDGI::Visualizations::Initialize failed" << DeviceRemovedReason(gfx); break; }
+                config.ddgi.rebuild = false;
+                log << "done.\n" << std::flush;
             }
 
             if (config.ddgi.reload)
             {
-                if (!Graphics::DDGI::Reload(gfx, gfxResources, ddgi, config, log)) break;
-                if (!Graphics::DDGI::Visualizations::Reload(gfx, gfxResources, ddgi, ddgiVis, config, log)) break;
+                if (!Graphics::DDGI::Reload(gfx, gfxResources, ddgi, config, log)) { log << "\nMain loop: Graphics::DDGI::Reload failed" << DeviceRemovedReason(gfx); break; }
+                if (!Graphics::DDGI::Visualizations::Reload(gfx, gfxResources, ddgi, ddgiVis, config, log)) { log << "\nMain loop: Graphics::DDGI::Visualizations::Reload failed" << DeviceRemovedReason(gfx); break; }
                 config.ddgi.reload = false;
             }
 
             if (config.rtao.reload)
             {
-                if (!Graphics::RTAO::Reload(gfx, gfxResources, rtao, log)) break;
+                if (!Graphics::RTAO::Reload(gfx, gfxResources, rtao, log)) { log << "\nMain loop: Graphics::RTAO::Reload failed" << DeviceRemovedReason(gfx); break; }
                 config.rtao.reload = false;
             }
 
             if (config.postProcess.reload)
             {
-                if (!Graphics::Composite::Reload(gfx, gfxResources, composite, log)) break;
+                if (!Graphics::Composite::Reload(gfx, gfxResources, composite, log)) { log << "\nMain loop: Graphics::Composite::Reload failed" << DeviceRemovedReason(gfx); break; }
                 config.postProcess.reload = false;
             }
         }
@@ -296,6 +344,39 @@ int Run(const std::vector<std::string>& arguments)
 
         CPU_TIMESTAMP_ENDANDRESOLVE(inputStat);
 
+        // RTXGI_CAMERA_WALK=<frames>: the camera walks +-6 m along x (Sponza's nave) over that period (testing)
+        static float cameraJumpOffset = 0.f; // (RTXGI_CAMERA_JUMP's, for the walk to go on from where the jump landed)
+        {
+            static const char* walk = std::getenv("RTXGI_CAMERA_WALK");
+            static bool haveBase = false;
+            static float baseX = 0.f;
+            if (walk && std::atoi(walk) > 0)
+            {
+                Scenes::Camera& camera = scene.cameras[scene.activeCamera];
+                if (!haveBase) { baseX = camera.data.position.x; haveBase = true; }
+                static const char* amp = std::getenv("RTXGI_CAMERA_WALK_AMP"); // its half-length, default 6
+                camera.data.position.x = baseX + cameraJumpOffset + (amp ? static_cast<float>(std::atof(amp)) : 6.f) * std::sin(6.2831853f * gfx.frameNumber / std::atoi(walk));
+            }
+        }
+
+        {
+            // RTXGI_CAMERA_JUMP="<frame> <metres>": the camera teleports along x at that frame, and back 200 frames later (testing)
+            static const char* jumpAt = std::getenv("RTXGI_CAMERA_JUMP");
+            unsigned frame = 0; float metres = 0.f;
+            if (jumpAt && sscanf(jumpAt, "%u %f", &frame, &metres) == 2)
+            {
+                Scenes::Camera& camera = scene.cameras[scene.activeCamera];
+                if (gfx.frameNumber == frame) { camera.data.position.x += metres; cameraJumpOffset += metres; }
+                if (gfx.frameNumber == frame + 200) { camera.data.position.x -= metres; cameraJumpOffset -= metres; }
+            }
+        }
+
+        {
+            // RTXGI_WORLD_CHANGE=<frame>: the application's "the world changed" call at that frame, the camera where it was (testing)
+            static const char* changeAt = std::getenv("RTXGI_WORLD_CHANGE");
+            if (changeAt && gfx.frameNumber == static_cast<uint32_t>(std::atoi(changeAt))) gfxResources.swWorldChanged = true;
+        }
+
         // Update the simulation / constant buffers
         CPU_TIMESTAMP_BEGIN(updateStat);
         Graphics::Update(gfx, gfxResources, config, scene);
@@ -313,6 +394,14 @@ int Run(const std::vector<std::string>& arguments)
             Graphics::GBuffer::Execute(gfx, gfxResources, gbuffer);
 
             // RTXGI: DDGI
+            {
+                const auto& camera = scene.GetActiveCamera().data.position;
+                config.ddgi.cascadeAnchor = { camera.x, camera.y, camera.z };
+                // RTXGI_ANCHOR_SWAY=<frames>: the cascades' anchor sways +-6 m along x over that period, the view still
+                // (for testing how the cascades take scrolling)
+                static const char* sway = std::getenv("RTXGI_ANCHOR_SWAY");
+                if (sway && std::atoi(sway) > 0) config.ddgi.cascadeAnchor.x += 6.f * std::sin(6.2831853f * gfx.frameNumber / std::atoi(sway));
+            }
             Graphics::DDGI::Update(gfx, gfxResources, ddgi, config);
             Graphics::DDGI::Execute(gfx, gfxResources, ddgi);
 
@@ -345,7 +434,7 @@ int Run(const std::vector<std::string>& arguments)
 
         // Submit
         CPU_TIMESTAMP_BEGIN(submitStat);
-        if (!Graphics::SubmitCmdList(gfx)) break;
+        if (!Graphics::SubmitCmdList(gfx)) { log << "\nMain loop: Graphics::SubmitCmdList failed" << DeviceRemovedReason(gfx); break; }
         CPU_TIMESTAMP_ENDANDRESOLVE(submitStat);
 
         // Present
@@ -369,14 +458,14 @@ int Run(const std::vector<std::string>& arguments)
             }
 
             // Resize all screen-space buffers
-            if (!Graphics::ResizeBegin(gfx, gfxResources, width, height, log)) break;             // Back buffers and GBuffer textures
-            if (!Graphics::PathTracing::Resize(gfx, gfxResources, pt, log)) break;                // PT Output and Accumulation
-            if (!Graphics::GBuffer::Resize(gfx, gfxResources, gbuffer, log)) break;               // GBuffer
-            if (!Graphics::DDGI::Resize(gfx, gfxResources, ddgi, log)) break;                     // DDGI
-            if (!Graphics::DDGI::Visualizations::Resize(gfx, gfxResources, ddgiVis, log)) break;  // DDGI Visualizations
-            if (!Graphics::RTAO::Resize(gfx, gfxResources, rtao, log)) break;                     // RTAO Raw and Output textures
-            if (!Graphics::Composite::Resize(gfx, gfxResources, composite, log)) break;           // Composite
-            if (!Graphics::ResizeEnd(gfx)) break;
+            if (!Graphics::ResizeBegin(gfx, gfxResources, width, height, log)) { log << "\nMain loop: Graphics::ResizeBegin failed" << DeviceRemovedReason(gfx); break; }             // Back buffers and GBuffer textures
+            if (!Graphics::PathTracing::Resize(gfx, gfxResources, pt, log)) { log << "\nMain loop: Graphics::PathTracing::Resize failed" << DeviceRemovedReason(gfx); break; }                // PT Output and Accumulation
+            if (!Graphics::GBuffer::Resize(gfx, gfxResources, gbuffer, log)) { log << "\nMain loop: Graphics::GBuffer::Resize failed" << DeviceRemovedReason(gfx); break; }               // GBuffer
+            if (!Graphics::DDGI::Resize(gfx, gfxResources, ddgi, log)) { log << "\nMain loop: Graphics::DDGI::Resize failed" << DeviceRemovedReason(gfx); break; }                     // DDGI
+            if (!Graphics::DDGI::Visualizations::Resize(gfx, gfxResources, ddgiVis, log)) { log << "\nMain loop: Graphics::DDGI::Visualizations::Resize failed" << DeviceRemovedReason(gfx); break; }  // DDGI Visualizations
+            if (!Graphics::RTAO::Resize(gfx, gfxResources, rtao, log)) { log << "\nMain loop: Graphics::RTAO::Resize failed" << DeviceRemovedReason(gfx); break; }                     // RTAO Raw and Output textures
+            if (!Graphics::Composite::Resize(gfx, gfxResources, composite, log)) { log << "\nMain loop: Graphics::Composite::Resize failed" << DeviceRemovedReason(gfx); break; }           // Composite
+            if (!Graphics::ResizeEnd(gfx)) { log << "\nMain loop: Graphics::ResizeEnd failed" << DeviceRemovedReason(gfx); break; }
             Windows::ResetWindowEvent();
         }
 
@@ -388,9 +477,111 @@ int Run(const std::vector<std::string>& arguments)
         }
 
         // Image Capture (user triggered)
+        // RTXGI_SCREENSHOT_FRAME=<n> in the environment: save a screenshot at that frame (for unattended comparisons)
+        {
+            // RTXGI_TOGGLE_CASCADES=<n>: switch between the DDGI cascades and the configured volumes at frame n (testing)
+            static const char* toggle = std::getenv("RTXGI_TOGGLE_CASCADES");
+            if (toggle && gfx.frameNumber == static_cast<uint32_t>(std::atoi(toggle))) { config.ddgi.cascadesEnabled = !config.ddgi.cascadesEnabled; config.ddgi.rebuild = true; }
+            // RTXGI_TOGGLE_UNBIASED=<n>: flip unbiased probe blending at frame n, as the UI checkbox does (testing)
+            static const char* toggleUnbiased = std::getenv("RTXGI_TOGGLE_UNBIASED");
+            if (toggleUnbiased && gfx.frameNumber == static_cast<uint32_t>(std::atoi(toggleUnbiased)))
+            {
+                for (auto* list : { &config.ddgi.volumes, &config.ddgi.configuredVolumes })
+                    for (Configs::DDGIVolume& v : *list) v.unbiasedBlend = !v.unbiasedBlend;
+                config.ddgi.rebuild = true;
+            }
+            // RTXGI_RT_VIEW=<n>: the ray tracing debug view, as the UI's combo (testing)
+            static const char* rtView = std::getenv("RTXGI_RT_VIEW");
+            if (rtView && gfx.frameNumber == 2) gfx.rtDebugView = std::atoi(rtView);
+            // RTXGI_CLUSTER_ERROR="<frame> <error>": set the cluster LOD error at that frame, as the UI slider does (testing)
+            static const char* clusterErrorAt = std::getenv("RTXGI_CLUSTER_ERROR");
+            if (clusterErrorAt)
+            {
+                unsigned frame = 0; float error = 0.f;
+                if (sscanf(clusterErrorAt, "%u %f", &frame, &error) == 2 && gfx.frameNumber == frame) gfx.clusterError = error;
+            }
+            static const char* shotFrame = std::getenv("RTXGI_SCREENSHOT_FRAME");
+            if (shotFrame && gfx.frameNumber == static_cast<uint32_t>(std::atoi(shotFrame))) input.event = Inputs::EInputEvent::SCREENSHOT;
+            // RTXGI_SCREENSHOT_AB=<n>: an A/B within one run: a screenshot at n (kept as R-BackBuffer-A.png), then the
+            // proxy toggled, and another 600 frames later
+            // RTXGI_SCREENSHOT_SEQ="<first> <step> <count>": screenshots kept as R-BackBuffer-<i>.png
+            static const char* seq = std::getenv("RTXGI_SCREENSHOT_SEQ");
+            if (seq)
+            {
+                int first = 0, step = 1, count = 0;
+                sscanf(seq, "%d %d %d", &first, &step, &count);
+                const int f = static_cast<int>(gfx.frameNumber);
+                if (f >= first && (f - first) % step == 0 && (f - first) / step < count) input.event = Inputs::EInputEvent::SCREENSHOT;
+                if (f > first + 1 && (f - first - 2) % step == 0 && (f - first - 2) / step < count)
+                {
+                    const std::string dir = config.scene.screenshotPath;
+                    std::rename((dir + "/R-BackBuffer.png").c_str(), (dir + "/R-BackBuffer-" + std::to_string((f - first - 2) / step) + ".png").c_str());
+                }
+            }
+            static const char* abFrame = std::getenv("RTXGI_SCREENSHOT_AB");
+            if (abFrame)
+            {
+                const uint32_t n = static_cast<uint32_t>(std::atoi(abFrame));
+                if (gfx.frameNumber == n || gfx.frameNumber == n + 600) input.event = Inputs::EInputEvent::SCREENSHOT;
+                if (gfx.frameNumber == n + 2)
+                {
+                    const std::string dir = config.scene.screenshotPath;
+                    std::rename((dir + "/R-BackBuffer.png").c_str(), (dir + "/R-BackBuffer-A.png").c_str());
+                    gfx.softwareProxy = !gfx.softwareProxy;
+                }
+            }
+        }
         if (input.event == Inputs::EInputEvent::SAVE_IMAGES || input.event == Inputs::EInputEvent::SCREENSHOT)
         {
             StoreImages(input.event, config, gfx, gfxResources, rtao, ddgi);
+        }
+
+        // The slowest frame since the log's last line
+        static double frameWindowMaxMs = 0.0;
+        static std::vector<double> frameWindowMs; // every frame's time since the log's last line
+        {
+            static auto lastFrame = std::chrono::high_resolution_clock::now();
+            const auto now = std::chrono::high_resolution_clock::now();
+            frameWindowMaxMs = (std::max)(frameWindowMaxMs, std::chrono::duration<double, std::milli>(now - lastFrame).count());
+            frameWindowMs.push_back(std::chrono::duration<double, std::milli>(now - lastFrame).count());
+            lastFrame = now;
+        }
+        // The frame time, in the log every 100 frames (the UI's average), for comparing runs without the window
+        if (gfx.frameNumber % 100 == 0)
+        {
+            log << "\nFrame " << gfx.frameNumber << ": " << 1000.f / ImGui::GetIO().Framerate << " ms/frame";
+            if (gfx.softwareRT && gfx.softwareClusters)
+            {
+                log << ", cluster LOD cut of " << gfxResources.swClusterLeaves << " clusters, " << gfxResources.swClusterFlatTris << " tris in " << gfxResources.swClusterCells.size() << " cells (last snapshot: " << gfxResources.swClusterCellsBuilt << " rebuilt, " << gfxResources.swClusterFlatMs << " ms)";
+                log << ", window: " << gfxResources.swClusterWinSnapshots << " snapshots, " << gfxResources.swClusterWinCells << " cells rebuilt, slowest " << gfxResources.swClusterWinMaxMs << " ms, "
+                    << gfxResources.swClusterWinBytes / 1024 << " KiB copied, slowest apply " << gfxResources.swClusterWinApplyMaxMs << " ms, slowest frame " << frameWindowMaxMs << " ms";
+                if (frameWindowMs.size() >= 10)
+                {
+                    // (the frame that wrote the log's last line is the first here, and the slowest in most windows)
+                    std::vector<double> sorted(frameWindowMs.begin() + 1, frameWindowMs.end());
+                    std::sort(sorted.begin(), sorted.end());
+                    log << ", frames p50 " << sorted[sorted.size() / 2] << " p95 " << sorted[sorted.size() * 95 / 100] << " p99 " << sorted[sorted.size() * 99 / 100] << " max " << sorted.back() << " ms";
+                }
+                if (gfxResources.swFrameCpuCount > 1)
+                    log << ", frame thread mean " << gfxResources.swFrameCpuSumMs / gfxResources.swFrameCpuCount << " max " << gfxResources.swFrameCpuMaxMs << " ms";
+                gfxResources.swFrameCpuMaxMs = gfxResources.swFrameCpuSumMs = 0.0; gfxResources.swFrameCpuCount = 0;
+                if (gfxResources.swClusterWinFailed) log << ", " << gfxResources.swClusterWinFailed << " cell builds found NO ROOM";
+                gfxResources.swClusterWinFailed = 0;
+                if (gfxResources.swInstOmitted) log << ", " << gfxResources.swInstOmitted << " instances OMITTED (past the top level's capacity)";
+                if (gfxResources.swLiveOmitted) log << ", " << gfxResources.swLiveOmitted << " references OMITTED (past the live words' capacity)";
+                gfxResources.swInstOmitted = 0;
+                if (gfxResources.swClusterWinDeferred) log << ", up to " << gfxResources.swClusterWinDeferred << " cells waiting";
+                gfxResources.swClusterWinDeferred = 0;
+                if (gfxResources.swClusterDropped) log << ", " << gfxResources.swClusterDropped << " top level entries DROPPED";
+                gfxResources.swClusterWinSnapshots = gfxResources.swClusterWinCells = 0; gfxResources.swClusterWinBytes = 0;
+                gfxResources.swClusterWinMaxMs = gfxResources.swClusterWinApplyMaxMs = 0.0;
+            }
+            frameWindowMaxMs = 0.0;
+            frameWindowMs.clear();
+            if (gfx.softwareRT && gfx.instCount) log << ", " << gfx.instCount << " instances (" << gfx.instCulled << " culled), top level " << gfx.instTopMs << " ms, static build " << gfx.instStaticMs << " ms";
+            if (config.ddgi.acProbeUpdates) log << ", AC probes: " << ddgi.acCounts[0] << " new, " << ddgi.acCounts[1] << " traced, " << ddgi.acCounts[2] << " relit";
+            if (config.ddgi.acProbeUpdates) { log << " (" << ddgi.acNewWindow << " new probe traces since the last line, " << ddgi.worldChanges << " world changes)"; ddgi.acNewWindow = 0; }
+            log << std::flush;
         }
 
     #ifdef GFX_PERF_INSTRUMENTATION

@@ -24,3 +24,8 @@ samples/test-harness/data/gltf/sponza/Sponza.cache
 samples/test-harness/data/gltf/tunnel/*.cache
 !samples/test-harness/data/gltf/two-rooms
 samples/test-harness/data/gltf/two-rooms/*.cache
+
+# build and run output of the macOS cross build
+out/
+# optional local clone (see samples/test-harness/docs/Handover.md)
+thirdparty/FidelityFX-SDK/

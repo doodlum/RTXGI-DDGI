@@ -25,6 +25,15 @@ namespace Graphics
         {
             Shaders::AddDefine(shader, L"RTXGI_DDGI_RESOURCE_MANAGEMENT", std::to_wstring(RTXGI_DDGI_RESOURCE_MANAGEMENT));
 
+            // The probe update shaders written to Shader Model 5.0 (Direct3D 11.0) rules: no load from a typed UAV the
+            // pass writes except through its "read" name, whole texel writes, no thread sync in varying flow control
+            // (rtxgi-sdk/shaders/ddgi/include/Common.hlsl). On by default so that the harness runs that logic;
+            // RTXGI_DDGI_SM50=0 in the environment runs the SDK's original
+            {
+                const char* sm50 = getenv("RTXGI_DDGI_SM50");
+                Shaders::AddDefine(shader, L"RTXGI_DDGI_SM50", (sm50 && atoi(sm50) == 0) ? L"0" : L"1");
+            }
+
         #if RTXGI_DDGI_USE_SHADER_CONFIG_FILE
             // Shader defines are specified in a config file
             Shaders::AddDefine(shader, L"RTXGI_DDGI_USE_SHADER_CONFIG_FILE", L"1");
@@ -154,6 +163,7 @@ namespace Graphics
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_RAYS_PER_PROBE", numRays.c_str());
             #endif
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY", std::to_wstring(volumeDesc.probeBlendingUseScrollSharedMemory));
+                Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_UNBIASED", std::to_wstring(volumeDesc.probeBlendingUnbiased));
 
             #if !RTXGI_DDGI_RESOURCE_MANAGEMENT && !RTXGI_DDGI_USE_SHADER_CONFIG_FILE && !RTXGI_DDGI_BINDLESS_RESOURCES
                 if (spirv) Shaders::AddDefine(shader, L"OUTPUT_REGISTER", L"2"); // Note: this register differs for irradiance vs. distance
@@ -184,6 +194,7 @@ namespace Graphics
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_RAYS_PER_PROBE", numRays.c_str());
             #endif
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY", std::to_wstring(volumeDesc.probeBlendingUseScrollSharedMemory));
+                Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_UNBIASED", std::to_wstring(volumeDesc.probeBlendingUnbiased));
 
             #if !RTXGI_DDGI_RESOURCE_MANAGEMENT && !RTXGI_DDGI_USE_SHADER_CONFIG_FILE && !RTXGI_DDGI_BINDLESS_RESOURCES
                 if (spirv) Shaders::AddDefine(shader, L"OUTPUT_REGISTER", L"3"); // Note: this register differs for irradiance vs. distance

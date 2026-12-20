@@ -21,9 +21,20 @@
  * Normalizes the world-space offset and writes it to the probe data texture.
  * Probe Relocation limits this range to [0.f, 0.45f).
  */
+#if !(defined(RTXGI_DDGI_SM50) && RTXGI_DDGI_SM50)
 void DDGIStoreProbeDataOffset(RWTexture2DArray<float4> probeData, uint3 coords, float3 wsOffset, DDGIVolumeDescGPU volume)
 {
     probeData[coords].xyz = wsOffset / volume.probeSpacing;
+}
+#endif
+
+/**
+ * The same, with the probe's classification state: the whole texel is written (Shader Model 5.0 cannot write a
+ * part of one).
+ */
+void DDGIStoreProbeDataOffset(RWTexture2DArray<float4> probeData, uint3 coords, float3 wsOffset, DDGIVolumeDescGPU volume, float state)
+{
+    probeData[coords] = float4(wsOffset / volume.probeSpacing, state);
 }
 
 //------------------------------------------------------------------------
@@ -38,6 +49,7 @@ float3 DDGILoadProbeDataOffset(Texture2DArray<float4> probeData, uint3 coords, D
     return probeData.Load(int4(coords, 0)).xyz * volume.probeSpacing;
 }
 
+#if !RTXGI_DDGI_SM50_FIXED // (a load from a typed UAV of a format Direct3D 11.0 cannot load: not compiled where it must not be used)
 /**
  * Reads the probe's position offset (from a RWTexture2DArray) and converts it to a world-space offset.
  */
@@ -45,5 +57,6 @@ float3 DDGILoadProbeDataOffset(RWTexture2DArray<float4> probeData, uint3 coords,
 {
     return probeData[coords].xyz * volume.probeSpacing;
 }
+#endif
 
 #endif // RTXGI_DDGI_PROBE_DATA_COMMON_HLSL

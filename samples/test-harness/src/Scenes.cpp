@@ -715,19 +715,39 @@ namespace Scenes
 
         }
 
+        // RTXGI_TEST_LIGHTS=<n>: n more point lights, placed by a fixed sequence in a box the size of Sponza's hall
+        // (testing the lighting's cost and noise with many lights)
+        if (const char* testLights = std::getenv("RTXGI_TEST_LIGHTS"))
+        {
+            uint32_t state = 0x9E3779B9u;
+            const auto next = [&state]() { state = state * 1664525u + 1013904223u; return static_cast<float>(state >> 8) / 16777216.f; };
+            const int count = std::clamp(std::atoi(testLights), 0, 4096);
+            for (int i = 0; i < count; i++)
+            {
+                pointLights.emplace_back();
+                pointLights.back().name = "Test " + std::to_string(i);
+                pointLights.back().type = ELightType::POINT;
+                pointLights.back().data.position = { -11.f + 22.f * next(), 0.8f + 6.2f * next(), -4.5f + 9.f * next() };
+                pointLights.back().data.color = { 0.4f + 0.6f * next(), 0.4f + 0.6f * next(), 0.4f + 0.6f * next() };
+                pointLights.back().data.power = 3.f;
+                pointLights.back().data.radius = 8.f;
+            }
+            scene.lights.resize(scene.hasDirectionalLight + spotLights.size() + pointLights.size());
+        }
+
         uint32_t lightIndex;
         scene.numSpotLights = static_cast<uint32_t>(spotLights.size());
         scene.firstSpotLight = scene.hasDirectionalLight;
         for (lightIndex = 0; lightIndex < scene.numSpotLights; lightIndex++)
         {
-            scene.lights[scene.hasDirectionalLight] = spotLights[lightIndex];
+            scene.lights[scene.hasDirectionalLight + lightIndex] = spotLights[lightIndex];
         }
 
         scene.numPointLights = static_cast<uint32_t>(pointLights.size());
         scene.firstPointLight = scene.hasDirectionalLight + scene.numSpotLights;
         for (lightIndex = 0; lightIndex < scene.numPointLights; lightIndex++)
         {
-            scene.lights[(scene.hasDirectionalLight + scene.numSpotLights)] = pointLights[lightIndex];
+            scene.lights[(scene.hasDirectionalLight + scene.numSpotLights + lightIndex)] = pointLights[lightIndex];
         }
 
         // Add scene cameras from config file
@@ -755,6 +775,325 @@ namespace Scenes
     /**
      * Loads and parses a glTF 2.0 scene.
      */
+    /**
+     * The open world test (scene.tile): the scene's instances again over a grid on the ground plane, the original at
+     * the grid's corner. The copies are instances (dynamic, without motion): out of the world space builds.
+     */
+    void AddTiles(const Configs::Config& config, Scene& scene)
+    {
+        const int n = static_cast<int>(std::min(config.scene.tile, 64u));
+        if (n <= 1) return;
+        rtxgi::AABB bounds = { { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX } };
+        for (const MeshInstance& instance : scene.instances)
+        {
+            bounds.min = rtxgi::Min(bounds.min, instance.boundingBox.min);
+            bounds.max = rtxgi::Max(bounds.max, instance.boundingBox.max);
+        }
+        const float sx = config.scene.tileSpacing > 0.f ? config.scene.tileSpacing : 1.1f * (bounds.max.x - bounds.min.x);
+        const float sz = config.scene.tileSpacing > 0.f ? config.scene.tileSpacing : 1.1f * (bounds.max.z - bounds.min.z);
+        const size_t originals = scene.instances.size();
+        scene.instances.reserve(originals * n * n);
+        for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+        {
+            if (i == 0 && j == 0) continue;
+            for (size_t k = 0; k < originals; k++)
+            {
+                MeshInstance instance = scene.instances[k];
+                instance.name += " (tile " + std::to_string(i) + "," + std::to_string(j) + ")";
+                instance.dynamic = true;
+                instance.motionPeriod = 0.f;
+                instance.transform[0][3] += sx * i;
+                instance.transform[2][3] += sz * j;
+                instance.boundingBox.min.x += sx * i; instance.boundingBox.max.x += sx * i;
+                instance.boundingBox.min.z += sz * j; instance.boundingBox.max.z += sz * j;
+                scene.instances.push_back(instance);
+            }
+        }
+    }
+
+    /**
+     * The moving test cube (scene.movingCube.*): its own mesh, material and instance, added after the scene loads
+     * (and after its cache: it is not part of the scene file). Its instance moves every frame (Animate).
+     */
+    static int AddCubeMesh(Scene& scene, const std::string& name, int materialIndex, float h);
+
+    // An instance's world bounds, from its mesh's box under its transform
+    static void SetInstanceBounds(const Scene& scene, MeshInstance& instance)
+    {
+        const rtxgi::AABB& box = scene.meshes[instance.meshIndex].boundingBox;
+        const float (*m)[4] = instance.transform;
+        const float c[3] = { 0.5f * (box.min.x + box.max.x), 0.5f * (box.min.y + box.max.y), 0.5f * (box.min.z + box.max.z) };
+        const float h[3] = { 0.5f * (box.max.x - box.min.x), 0.5f * (box.max.y - box.min.y), 0.5f * (box.max.z - box.min.z) };
+        float lo[3], hi[3];
+        for (int a = 0; a < 3; a++)
+        {
+            const float centre = m[a][0] * c[0] + m[a][1] * c[1] + m[a][2] * c[2] + m[a][3];
+            const float extent = fabsf(m[a][0]) * h[0] + fabsf(m[a][1]) * h[1] + fabsf(m[a][2]) * h[2];
+            lo[a] = centre - extent; hi[a] = centre + extent;
+        }
+        instance.boundingBox.min = { lo[0], lo[1], lo[2] };
+        instance.boundingBox.max = { hi[0], hi[1], hi[2] };
+    }
+
+    /**
+     * The rotation test (scene.rotate, degrees): every instance turned about the vertical through the origin, so that
+     * nothing is aligned with the axes; with scene.rotateRandom, each tile copy and scattered cube instead turns
+     * about its own centre by its own angle and axis (the scene's own instances stay as they are).
+     */
+    void AddRotation(const Configs::Config& config, Scene& scene, size_t originals)
+    {
+        if (config.scene.rotate == 0.f && !config.scene.rotateRandom) return;
+        uint32_t seed = 0x1234567u;
+        const auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return static_cast<float>(seed >> 8) / 16777216.f; };
+        for (size_t i = 0; i < scene.instances.size(); i++)
+        {
+            MeshInstance& instance = scene.instances[i];
+            float axis[3] = { 0.f, 1.f, 0.f }, angle = config.scene.rotate * XM_PI / 180.f, pivot[3] = { 0.f, 0.f, 0.f };
+            if (config.scene.rotateRandom)
+            {
+                if (i < originals) continue;
+                const float z = 2.f * rnd() - 1.f, phi = 2.f * XM_PI * rnd(), r = sqrtf((std::max)(0.f, 1.f - z * z));
+                axis[0] = r * cosf(phi); axis[1] = z; axis[2] = r * sinf(phi);
+                angle = 2.f * XM_PI * rnd();
+                pivot[0] = 0.5f * (instance.boundingBox.min.x + instance.boundingBox.max.x);
+                pivot[1] = 0.5f * (instance.boundingBox.min.y + instance.boundingBox.max.y);
+                pivot[2] = 0.5f * (instance.boundingBox.min.z + instance.boundingBox.max.z);
+            }
+            const float c = cosf(angle), s = sinf(angle), t = 1.f - c, x = axis[0], y = axis[1], z = axis[2];
+            const float R[3][3] = { { t * x * x + c, t * x * y - s * z, t * x * z + s * y }, { t * x * y + s * z, t * y * y + c, t * y * z - s * x }, { t * x * z - s * y, t * y * z + s * x, t * z * z + c } };
+            float m[3][4];
+            for (int a = 0; a < 3; a++)
+            {
+                for (int b = 0; b < 3; b++) m[a][b] = R[a][0] * instance.transform[0][b] + R[a][1] * instance.transform[1][b] + R[a][2] * instance.transform[2][b];
+                m[a][3] = pivot[a] + R[a][0] * (instance.transform[0][3] - pivot[0]) + R[a][1] * (instance.transform[1][3] - pivot[1]) + R[a][2] * (instance.transform[2][3] - pivot[2]);
+            }
+            memcpy(instance.transform, m, sizeof(m));
+            for (int a = 0; a < 3; a++)
+            {
+                // a mover's path turns with it
+                const float centre = pivot[a] + R[a][0] * (instance.motionCenter[0] - pivot[0]) + R[a][1] * (instance.motionCenter[1] - pivot[1]) + R[a][2] * (instance.motionCenter[2] - pivot[2]);
+                const float travel = R[a][0] * instance.motionTravel[0] + R[a][1] * instance.motionTravel[1] + R[a][2] * instance.motionTravel[2];
+                m[a][0] = centre; m[a][1] = travel;
+            }
+            for (int a = 0; a < 3; a++) { instance.motionCenter[a] = m[a][0]; instance.motionTravel[a] = m[a][1]; }
+            SetInstanceBounds(scene, instance);
+        }
+    }
+
+    /**
+     * The dense scene test (scene.scatter): that many grey cubes of 0.05 to 0.5 (a few up to 2) across the scene's
+     * bounds, each an instance of one unit cube mesh; a fraction of them (scene.scatterMoving) slide back and forth.
+     */
+    void AddScatter(const Configs::Config& config, Scene& scene)
+    {
+        if (config.scene.scatter == 0) return;
+        rtxgi::AABB bounds = { { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX } };
+        for (const MeshInstance& instance : scene.instances)
+        {
+            bounds.min = rtxgi::Min(bounds.min, instance.boundingBox.min);
+            bounds.max = rtxgi::Max(bounds.max, instance.boundingBox.max);
+        }
+        Material material;
+        material.name = "Scatter Cube";
+        material.data.albedo = { 0.6f, 0.55f, 0.5f };
+        material.data.opacity = 1.f;
+        material.data.emissiveColor = { 0.f, 0.f, 0.f };
+        material.data.roughness = 1.f;
+        material.data.metallic = 0.f;
+        material.data.alphaMode = 0;
+        material.data.alphaCutoff = 0.5f;
+        material.data.doubleSided = 0;
+        material.data.albedoTexIdx = -1;
+        material.data.roughnessMetallicTexIdx = -1;
+        material.data.normalTexIdx = -1;
+        material.data.emissiveTexIdx = -1;
+        const int materialIndex = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(material);
+        const int meshIndex = AddCubeMesh(scene, "Scatter Cube", materialIndex, 0.5f);
+
+        uint32_t seed = 0x9E3779B9u;
+        const auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return static_cast<float>(seed >> 8) / 16777216.f; };
+        scene.instances.reserve(scene.instances.size() + config.scene.scatter);
+        for (uint32_t k = 0; k < config.scene.scatter; k++)
+        {
+            const float u = rnd();
+            const float size = u > 0.98f ? 1.f + rnd() : 0.05f + 0.45f * u * u;
+            const float c[3] = { bounds.min.x + rnd() * (bounds.max.x - bounds.min.x),
+                                 bounds.min.y + 0.5f * size + rnd() * rnd() * (bounds.max.y - bounds.min.y),
+                                 bounds.min.z + rnd() * (bounds.max.z - bounds.min.z) };
+            MeshInstance instance;
+            instance.name = "Scatter Cube " + std::to_string(k);
+            instance.meshIndex = meshIndex;
+            instance.dynamic = true;
+            for (int a = 0; a < 3; a++) { instance.transform[a][a] = size; instance.transform[a][3] = c[a]; instance.motionCenter[a] = c[a]; }
+            if (rnd() < config.scene.scatterMoving)
+            {
+                instance.motionTravel[0] = 2.f * rnd() - 1.f; instance.motionTravel[2] = 2.f * rnd() - 1.f;
+                instance.motionPeriod = (2.f + 6.f * rnd()) * 60.f;
+                instance.motionRest = config.scene.scatterRest * 60.f;
+                instance.moving = true;
+            }
+            instance.boundingBox.min = { c[0] - 0.5f * size, c[1] - 0.5f * size, c[2] - 0.5f * size };
+            instance.boundingBox.max = { c[0] + 0.5f * size, c[1] + 0.5f * size, c[2] + 0.5f * size };
+            scene.instances.push_back(instance);
+        }
+    }
+
+    void AddMovingCube(const Configs::Config& config, Scene& scene)
+    {
+        if (!config.scene.movingCube) return;
+
+        Material material;
+        material.name = "Moving Cube";
+        material.data.albedo = { config.scene.movingCubeAlbedo.x, config.scene.movingCubeAlbedo.y, config.scene.movingCubeAlbedo.z };
+        material.data.opacity = 1.f;
+        material.data.emissiveColor = { config.scene.movingCubeEmissive.x, config.scene.movingCubeEmissive.y, config.scene.movingCubeEmissive.z };
+        material.data.roughness = 1.f;
+        material.data.metallic = 0.f;
+        material.data.alphaMode = 0;
+        material.data.alphaCutoff = 0.5f;
+        material.data.doubleSided = 0;
+        material.data.albedoTexIdx = -1;
+        material.data.roughnessMetallicTexIdx = -1;
+        material.data.normalTexIdx = -1;
+        material.data.emissiveTexIdx = -1;
+        const int materialIndex = static_cast<int>(scene.materials.size());
+        scene.materials.push_back(material);
+
+        const float h = 0.5f * config.scene.movingCubeSize;
+        const int cubeMesh = AddCubeMesh(scene, "Moving Cube", materialIndex, h);
+
+        MeshInstance instance;
+        instance.name = "Moving Cube";
+        instance.meshIndex = cubeMesh;
+        instance.dynamic = true;
+        const XMFLOAT3& c = config.scene.movingCubeCenter;
+        const XMFLOAT3& t = config.scene.movingCubeTravel;
+        instance.motionCenter[0] = c.x; instance.motionCenter[1] = c.y; instance.motionCenter[2] = c.z;
+        instance.motionTravel[0] = t.x; instance.motionTravel[1] = t.y; instance.motionTravel[2] = t.z;
+        instance.motionPeriod = (std::max)(config.scene.movingCubePeriod, 0.1f) * 60.f;
+        instance.moving = true;
+        instance.transform[0][3] = c.x;
+        instance.transform[1][3] = c.y;
+        instance.transform[2][3] = c.z;
+        instance.boundingBox.min = { c.x - h, c.y - h, c.z - h };
+        instance.boundingBox.max = { c.x + h, c.y + h, c.z + h };
+        scene.instances.push_back(instance);
+    }
+
+    // A cube mesh of half size h: six faces of four vertices, counter clockwise seen from outside (as glTF)
+    static int AddCubeMesh(Scene& scene, const std::string& name, int materialIndex, float h)
+    {
+        const float faces[6][3][3] = // normal, tangent, bitangent: tangent x bitangent = normal
+        {
+            { {  1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } }, { { -1, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 } },
+            { { 0,  1, 0 }, { 0, 0, 1 }, { 1, 0, 0 } }, { { 0, -1, 0 }, { 1, 0, 0 }, { 0, 0, 1 } },
+            { { 0, 0,  1 }, { 1, 0, 0 }, { 0, 1, 0 } }, { { 0, 0, -1 }, { 0, 1, 0 }, { 1, 0, 0 } },
+        };
+        const float corners[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+        MeshPrimitive mp;
+        mp.index = static_cast<int>(scene.numMeshPrimitives);
+        mp.material = materialIndex;
+        mp.opaque = true;
+        mp.doubleSided = false;
+        mp.vertexByteOffset = 0;
+        mp.indexByteOffset = 0;
+        mp.boundingBox.min = { -h, -h, -h };
+        mp.boundingBox.max = { h, h, h };
+        for (int f = 0; f < 6; f++)
+        {
+            const float (*n)[3] = faces[f];
+            const uint32_t base = static_cast<uint32_t>(mp.vertices.size());
+            for (int c = 0; c < 4; c++)
+            {
+                Graphics::Vertex v = {};
+                v.position = { h * (n[0][0] + corners[c][0] * n[1][0] + corners[c][1] * n[2][0]),
+                               h * (n[0][1] + corners[c][0] * n[1][1] + corners[c][1] * n[2][1]),
+                               h * (n[0][2] + corners[c][0] * n[1][2] + corners[c][1] * n[2][2]) };
+                v.normal = { n[0][0], n[0][1], n[0][2] };
+                v.tangent = { n[1][0], n[1][1], n[1][2], 1.f };
+                v.uv0 = { 0.5f * (corners[c][0] + 1.f), 0.5f * (corners[c][1] + 1.f) };
+                mp.vertices.push_back(v);
+            }
+            for (uint32_t i : { 0u, 1u, 2u, 0u, 2u, 3u }) mp.indices.push_back(base + i);
+        }
+
+        Mesh mesh;
+        mesh.index = static_cast<int>(scene.meshes.size());
+        mesh.name = name;
+        mesh.numIndices = static_cast<uint32_t>(mp.indices.size());
+        mesh.numVertices = static_cast<uint32_t>(mp.vertices.size());
+        mesh.boundingBox = mp.boundingBox;
+        mesh.primitives.push_back(mp);
+        scene.meshes.push_back(mesh);
+        scene.numMeshPrimitives++;
+        scene.numTriangles += mesh.numIndices / 3;
+        return mesh.index;
+    }
+
+    /**
+     * Moves the dynamic instances for a frame: each slides back and forth along its travel (a sine over its period).
+     */
+    bool Animate(Scene& scene, uint32_t frame)
+    {
+        bool moved = false;
+        uint32_t index = 0;
+        for (MeshInstance& instance : scene.instances)
+        {
+            index++;
+            if (!instance.dynamic || instance.motionPeriod <= 0.f) continue;
+            // With a rest (scene.scatterRest): it moves for 0.37 of its period, then stays where it stopped for its
+            // rest, and so on (each from its own start). It counts as moving until it has been still for 20 frames,
+            // as a game's physics would put it to sleep.
+            float phase = static_cast<float>(frame);
+            bool moving = true;
+            if (instance.motionRest > 0.f)
+            {
+                const float stretch = 0.37f * instance.motionPeriod, cycle = stretch + instance.motionRest;
+                const float time = static_cast<float>(frame) + static_cast<float>((index * 2654435761u) % 4096u);
+                const float cycles = floorf(time / cycle), within = time - cycles * cycle;
+                phase = cycles * stretch + (std::min)(within, stretch);
+                moving = within < stretch + 20.f;
+            }
+            if (moving != instance.moving)
+            {
+                instance.moving = moving;
+                instance.version++;
+                scene.staticEpoch++;
+            }
+            if (!moving) continue;
+            const float s = sinf(2.f * XM_PI * phase / instance.motionPeriod);
+            for (int a = 0; a < 3; a++) instance.transform[a][3] = instance.motionCenter[a] + s * instance.motionTravel[a];
+            SetInstanceBounds(scene, instance);
+            moved = true;
+        }
+        return moved;
+    }
+
+    /**
+     * Streaming, as a game loads and unloads its world around the camera (scene.streamRadius): the tile copies and
+     * scattered objects (the instances from 'originals' on) whose centre is past the radius are not present.
+     */
+    void Stream(Scene& scene, const float camera[3], float radius, size_t originals)
+    {
+        if (radius <= 0.f) return;
+        for (size_t i = originals; i < scene.instances.size(); i++)
+        {
+            MeshInstance& instance = scene.instances[i];
+            const float d[3] = { 0.5f * (instance.boundingBox.min.x + instance.boundingBox.max.x) - camera[0],
+                                 0.5f * (instance.boundingBox.min.y + instance.boundingBox.max.y) - camera[1],
+                                 0.5f * (instance.boundingBox.min.z + instance.boundingBox.max.z) - camera[2] };
+            // 5% of hysteresis, so an instance at the edge does not flicker
+            const float distance = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            const bool present = instance.present ? distance < radius * 1.05f : distance < radius;
+            if (present == instance.present) continue;
+            instance.present = present;
+            instance.version++;
+            scene.staticEpoch++;
+        }
+    }
+
     bool Initialize(const Configs::Config& config, Scene& scene, std::ofstream& log)
     {
         // Set the scene name
@@ -792,6 +1131,12 @@ namespace Scenes
         if (Caches::Deserialize(sceneCache, scene, log))
         {
             ParseConfigCamerasLights(config, scene);
+            const size_t originals = scene.instances.size();
+            scene.numOriginalInstances = static_cast<uint32_t>(originals);
+            AddTiles(config, scene);
+            AddScatter(config, scene);
+            AddRotation(config, scene, originals);
+            AddMovingCube(config, scene);
             return true;
         }
 
@@ -831,6 +1176,12 @@ namespace Scenes
 
         // Add config specific cameras and lights
         ParseConfigCamerasLights(config, scene);
+        const size_t originals = scene.instances.size();
+        scene.numOriginalInstances = static_cast<uint32_t>(originals);
+        AddTiles(config, scene);
+        AddScatter(config, scene);
+        AddRotation(config, scene, originals);
+        AddMovingCube(config, scene);
 
         return true;
     }

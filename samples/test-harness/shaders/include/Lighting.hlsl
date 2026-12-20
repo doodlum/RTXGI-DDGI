@@ -88,7 +88,7 @@ float3 EvaluateSpotLight(
         float  lightDistance = length(lightVector);
 
         // Early out, light energy doesn't reach the surface
-        if (lightDistance > spotLight.radius) return float3(0.f, 0.f, 0.f);
+        if (lightDistance > spotLight.radius) continue;
 
         float tmax = (lightDistance - viewBias);
         float visibility = LightVisibility(payload, lightVector, tmax, normalBias, viewBias, bvh);
@@ -123,7 +123,7 @@ float3 EvaluatePointLight(
     for (uint lightIndex = 0; lightIndex < GetNumPointLights(); lightIndex++)
     {
         // Get the index of the point light
-        uint index = HasDirectionalLight() + GetNumSpotLights();
+        uint index = HasDirectionalLight() + GetNumSpotLights() + lightIndex;
 
         // Load the point light
         Light pointLight = lights[index];
@@ -132,13 +132,13 @@ float3 EvaluatePointLight(
         float  lightDistance = length(lightVector);
 
         // Early out, light energy doesn't reach the surface
-        if (lightDistance > pointLight.radius) return float3(0.f, 0.f, 0.f);
+        if (lightDistance > pointLight.radius) continue;
 
         float tmax = (lightDistance - viewBias);
         float visibility = LightVisibility(payload, lightVector, tmax, normalBias, viewBias, bvh);
 
         // Early out, this light isn't visible from the surface
-        if (visibility <= 0.f) return float3(0.f, 0.f, 0.f);
+        if (visibility <= 0.f) continue;
 
         // Compute lighting
         float3 lightDirection = normalize(lightVector);
@@ -205,6 +205,67 @@ float3 DirectDiffuseLighting(
     }
 
     return (brdf * lighting);
+}
+
+/**
+ * What a spot or point light gives the surface with nothing in the way.
+ */
+float3 LocalLightUnshadowed(Payload payload, Light light, bool spot, out float3 lightVector, out float lightDistance)
+{
+    lightVector = (light.position - payload.worldPosition);
+    lightDistance = length(lightVector);
+    if (lightDistance > light.radius) return float3(0.f, 0.f, 0.f);
+    const float3 lightDirection = lightVector / max(lightDistance, 1e-6f);
+    const float nol = max(dot(payload.normal, lightDirection), 0.f);
+    float attenuation = 1.f;
+    if (spot) attenuation = SpotAttenuation(normalize(light.direction), -lightDirection, light.umbraAngle, light.penumbraAngle);
+    return light.power * light.color * (nol * attenuation * LightFalloff(lightDistance) * LightWindowing(lightDistance, light.radius));
+}
+
+/**
+ * Direct lighting for a probe ray's hit, at a cost that does not grow with the number of lights: a shadow ray
+ * for the directional light, and one for the spot and point lights together. That one goes to a light chosen
+ * in proportion to what each gives unshadowed (one pass over the lights, no ray), and the light's part is
+ * scaled by the inverse of its chance. The estimate is unbiased; a probe's rays and its history average the
+ * noise. With one spot or point light it is the same as DirectDiffuseLighting.
+ * u is a random number in [0, 1), new for every hit and frame.
+ */
+float3 DirectDiffuseLightingStochastic(
+    Payload payload,
+    float normalBias,
+    float viewBias,
+    RaytracingAccelerationStructure bvh,
+    StructuredBuffer<Light> lights,
+    float u)
+{
+    float3 lighting = 0.f;
+    if (HasDirectionalLight()) lighting += EvaluateDirectionalLight(payload, normalBias, viewBias, bvh, lights);
+
+    const uint first = HasDirectionalLight(), numSpot = GetNumSpotLights(), count = numSpot + GetNumPointLights();
+    float total = 0.f, chosenWeight = 0.f;
+    uint chosen = 0xFFFFFFFF;
+    for (uint lightIndex = 0; lightIndex < count; lightIndex++)
+    {
+        float3 lightVector;
+        float lightDistance;
+        const float3 unshadowed = LocalLightUnshadowed(payload, lights[first + lightIndex], lightIndex < numSpot, lightVector, lightDistance);
+        const float weight = max(unshadowed.r, max(unshadowed.g, unshadowed.b));
+        if (weight <= 0.f) continue;
+        // (a weighted reservoir of one, drawn with the one random number)
+        total += weight;
+        const float chance = weight / total;
+        if (u < chance) { chosen = lightIndex; chosenWeight = weight; u = u / chance; }
+        else u = (u - chance) / max(1.f - chance, 1e-6f);
+    }
+    if (chosen != 0xFFFFFFFF)
+    {
+        float3 lightVector;
+        float lightDistance;
+        const float3 unshadowed = LocalLightUnshadowed(payload, lights[first + chosen], chosen < numSpot, lightVector, lightDistance);
+        const float visibility = LightVisibility(payload, lightVector, (lightDistance - viewBias), normalBias, viewBias, bvh);
+        lighting += unshadowed * (visibility * total / chosenWeight);
+    }
+    return ((payload.albedo / PI) * lighting);
 }
 
 #endif // LIGHTING_HLSL

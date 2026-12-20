@@ -144,6 +144,11 @@ namespace rtxgi
         // Using shared memory for scroll tests in probe blending can be a performance win on some hardware by reducing the compute workload
         bool            probeBlendingUseScrollSharedMemory = false;
 
+        // Blend a probe's history without a bias to dark: in linear space, the irradiance encoding gamma only for storage
+        // (a long average of encoded values settles darker: Jensen's inequality), and the large change, brightness clamp
+        // and smallest step rules applied either way (the original applies them only one way, each favouring dark)
+        bool            probeBlendingUnbiased = false;
+
         // Probe relocation moves probes to more useful positions
         bool            probeRelocationEnabled = false;
         bool            probeRelocationNeedsReset = false;
@@ -258,6 +263,8 @@ namespace rtxgi
         void SetOrigin(const float3& value) { m_desc.origin = value; }
 
         void SetScrollAnchor(const float3& value) { m_probeScrollAnchor = value; }
+        // The next Update takes the volume all the way to its anchor (a teleport): call ClearProbes with it
+        void SetProbeScrollSnap() { m_probeScrollSnap = true; }
 
         void SetProbeSpacing(const float3& value) { m_desc.probeSpacing = value; }
 
@@ -414,6 +421,7 @@ namespace rtxgi
         float3         m_probeScrollAnchor = { 0.f, 0.f, 0.f };                // The anchor position for a scrolling volume to target for it's effective origin
         int3           m_probeScrollOffsets = { 0, 0, 0 };                     // Grid-space space offsets for scrolling movement
         int3           m_probeScrollDirections = { 0, 0, 0 };                  // Direction of scrolling movement
+        bool           m_probeScrollSnap = false;                              // The next scroll is not limited to a plane an axis
         bool           m_probeScrollClear[3] = { 0, 0, 0 };                    // If probes of a plane need to be cleared due to scrolling movement
 
         float          m_averageVariability = 0;                               // Average variability for last update's probe irradiance values

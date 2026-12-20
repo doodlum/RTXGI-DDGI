@@ -37,6 +37,9 @@ PackedPayload PackPayload(Payload input)
     output.packed1.y  = f32tof16(input.shadingNormal.z);
     output.packed1.y |= f32tof16(input.opacity) << 16;
     output.packed1.z  = f32tof16(input.hitKind);
+    output.packed1.z |= f32tof16(input.emissive.r) << 16;
+    output.packed2    = f32tof16(input.emissive.g);
+    output.packed2   |= f32tof16(input.emissive.b) << 16;
 
     return output;
 }
@@ -65,6 +68,9 @@ Payload UnpackPayload(PackedPayload input)
     output.shadingNormal.z = f16tof32(input.packed1.y);
     output.opacity = f16tof32(input.packed1.y >> 16);
     output.hitKind = f16tof32(input.packed1.z);
+    output.emissive.r = f16tof32(input.packed1.z >> 16);
+    output.emissive.g = f16tof32(input.packed2);
+    output.emissive.b = f16tof32(input.packed2 >> 16);
 
     return output;
 }

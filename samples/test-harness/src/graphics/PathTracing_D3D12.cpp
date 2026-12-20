@@ -117,6 +117,9 @@ namespace Graphics
                     &resources.rtpsoInfo),
                     "create path tracing RTPSO!\n", log);
 
+                // The same ray generation shader as a compute shader, for software ray tracing
+                CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.shaders, 8, 8, resources.swCS, &resources.swPSO), "create PathTracing software ray tracing PSO!\n", log);
+
             #ifdef GFX_NAME_OBJECTS
                 resources.rtpso->SetName(L"Path Tracing RTPSO");
             #endif
@@ -182,7 +185,7 @@ namespace Graphics
 
                 // Entry 0: Ray Generation Shader and descriptor heap pointer
                 memcpy(pData, resources.rtpsoInfo->GetShaderIdentifier(resources.shaders.rgs.exportName.c_str()), shaderIdSize);
-                *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart();
+                *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = rtxgi::HeapStartGPU(d3dResources.srvDescHeap);
                 resources.shaderTableRGSStartAddress = resources.shaderTable->GetGPUVirtualAddress();
 
                 // Entry 1: Miss Shader
@@ -196,8 +199,8 @@ namespace Graphics
                 {
                     pData += resources.shaderTableRecordSize;
                     memcpy(pData, resources.rtpsoInfo->GetShaderIdentifier(resources.shaders.hitGroups[hitGroupIndex].exportName), shaderIdSize);
-                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart();
-                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize + 8) = d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart();
+                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = rtxgi::HeapStartGPU(d3dResources.srvDescHeap);
+                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize + 8) = rtxgi::HeapStartGPU(d3dResources.samplerDescHeap);
                 }
                 resources.shaderTableHitGroupTableStartAddress = resources.shaderTableMissTableStartAddress + resources.shaderTableMissTableSize;
                 resources.shaderTableHitGroupTableSize = static_cast<UINT>(resources.shaders.hitGroups.size()) * resources.shaderTableRecordSize;
@@ -344,8 +347,8 @@ namespace Graphics
 
                 // Set the root parameter descriptor tables
             #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_RESOURCE_ARRAYS
-                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart());
-                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart());
+                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, rtxgi::HeapStartGPU(d3dResources.samplerDescHeap));
+                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, rtxgi::HeapStartGPU(d3dResources.srvDescHeap));
             #endif
 
                 // Dispatch rays
@@ -366,11 +369,12 @@ namespace Graphics
                 desc.Depth = 1;
 
                 // Set the PSO
-                d3d.cmdList[d3d.frameIndex]->SetPipelineState1(resources.rtpso);
+                if (!d3d.softwareRT) d3d.cmdList[d3d.frameIndex]->SetPipelineState1(resources.rtpso);
 
                 // Dispatch rays
                 GPU_TIMESTAMP_BEGIN(resources.gpuStat->GetGPUQueryBeginIndex());
-                d3d.cmdList[d3d.frameIndex]->DispatchRays(&desc);
+                if (d3d.softwareRT) DispatchSoftwareRays(d3d, d3dResources, resources.swPSO, desc.Width, desc.Height, desc.Depth, 8, 8);
+                else d3d.cmdList[d3d.frameIndex]->DispatchRays(&desc);
                 GPU_TIMESTAMP_END(resources.gpuStat->GetGPUQueryEndIndex());
 
                 // Transition the output buffer to a copy source (from UAV)
@@ -415,6 +419,8 @@ namespace Graphics
                 resources.shaders.Release();
 
                 SAFE_RELEASE(resources.rtpsoInfo);
+                SAFE_RELEASE(resources.swPSO);
+                resources.swCS.Release();
                 SAFE_RELEASE(resources.rtpso);
 
                 resources.shaderTableSize = 0;

@@ -12,6 +12,7 @@
 
 #ifdef GFX_PERF_MARKERS
 #include <pix.h>
+
 #endif
 
 using namespace rtxgi;
@@ -21,6 +22,10 @@ using namespace rtxgi::d3d12;
 #error RTXGI SDK DDGI Managed Mode is not compatible with bindless resources!
 #endif
 
+// Proxy probe trace thread groups: 128 of a probe's rays per group (measured on Sponza at 256 rays: 32 wide ~17.3 ms,
+// 64 ~17.2, 128 ~16.7, 256 ~16.9; 16 wide ~19.2)
+static const UINT SW_PROXY_PROBE_GROUP = 128;
+
 namespace Graphics
 {
     namespace D3D12
@@ -28,9 +33,310 @@ namespace Graphics
         namespace DDGI
         {
 
+
             //----------------------------------------------------------------------------------------------------------
             // DDGIVolume Resource Creation Functions (Unmanaged Mode)
             //----------------------------------------------------------------------------------------------------------
+
+            //----------------------------------------------------------------------------------------------------------
+            // Assassin's Creed style probe updates (Configs::DDGI::acProbeUpdates)
+            //----------------------------------------------------------------------------------------------------------
+
+            // Must match RTXGI_DDGI_PROBE_SCHEDULE_* (rtxgi-sdk/shaders/ddgi/include/ProbeRayCommon.hlsl)
+            enum EProbeSchedule : uint8_t { PROBE_SKIP = 0, PROBE_TRACE = 1, PROBE_RELIGHT = 2, PROBE_NEW = 3 };
+
+            /**
+             * A volume's probe schedule (a texel a probe, as Probe Data), its ray hit cache (2 texture arrays, as Ray Data)
+             * and the schedule's upload buffer, with their UAVs after the SDK's 6 of the volume (+6 the schedule, +7 and +8 the cache).
+             */
+            bool CreateProbeSchedule(Globals& d3d, Resources& resources, const DDGIVolumeDesc& volumeDesc, ID3D12DescriptorHeap* heap, UINT entrySize, std::ofstream& log)
+            {
+                if (resources.probeSchedules.size() <= volumeDesc.index) resources.probeSchedules.resize(volumeDesc.index + 1);
+                Resources::ProbeSchedule& ps = resources.probeSchedules[volumeDesc.index];
+
+                UINT width, height, slices;
+                GetDDGIVolumeTextureDimensions(volumeDesc, EDDGIVolumeTextureType::Data, width, height, slices);
+                ps.width = width; ps.height = height; ps.slices = slices;
+                TextureDesc scheduleDesc = { width, height, slices, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+                CHECK(CreateTexture(d3d, scheduleDesc, &ps.schedule), "create DDGIVolume probe schedule texture array!", log);
+
+                UINT rayWidth, rayHeight, raySlices;
+                GetDDGIVolumeTextureDimensions(volumeDesc, EDDGIVolumeTextureType::RayData, rayWidth, rayHeight, raySlices);
+                for (UINT i = 0; i < 2; i++)
+                {
+                    TextureDesc hitDesc = { rayWidth, rayHeight, raySlices, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+                    CHECK(CreateTexture(d3d, hitDesc, &ps.hitCache[i]), "create DDGIVolume ray hit cache texture array!", log);
+                }
+
+                D3D12_RESOURCE_DESC texDesc = {};
+                texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                texDesc.Width = width;
+                texDesc.Height = height;
+                texDesc.DepthOrArraySize = static_cast<UINT16>(slices);
+                texDesc.MipLevels = 1;
+                texDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                texDesc.SampleDesc.Count = 1;
+                texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                ps.footprints.resize(slices);
+                UINT64 total = 0;
+                d3d.device->GetCopyableFootprints(&texDesc, 0, slices, 0, ps.footprints.data(), nullptr, nullptr, &total);
+                ps.uploadSlotBytes = (total + 511) & ~511ull;
+                BufferDesc uploadDesc = { ps.uploadSlotBytes * MAX_FRAMES_IN_FLIGHT, 0, EHeapType::UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE };
+                CHECK(CreateBuffer(d3d, uploadDesc, &ps.upload), "create DDGIVolume probe schedule upload buffer!", log);
+                D3D12_RANGE readRange = {};
+                if (FAILED(ps.upload->Map(0, &readRange, reinterpret_cast<void**>(&ps.uploadPtr)))) return false;
+
+                // The UAVs (bindless: relative to the RWTexture2DArray range)
+                const UINT base = volumeDesc.index * rtxgi::GetDDGIVolumeNumTex2DArrayDescriptors() + 6;
+                ps.scheduleIndex = base;
+                ps.hitCacheIndex = base + 1;
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+                uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                uavDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                D3D12_CPU_DESCRIPTOR_HANDLE handle = rtxgi::HeapStartCPU(heap);
+                handle.ptr += (DescriptorHeapOffsets::UAV_DDGI_VOLUME_TEX2DARRAY + base) * entrySize;
+                uavDesc.Texture2DArray.ArraySize = slices;
+                d3d.device->CreateUnorderedAccessView(ps.schedule, nullptr, &uavDesc, handle);
+                uavDesc.Texture2DArray.ArraySize = raySlices;
+                for (UINT i = 0; i < 2; i++)
+                {
+                    handle.ptr += entrySize;
+                    d3d.device->CreateUnorderedAccessView(ps.hitCache[i], nullptr, &uavDesc, handle);
+                }
+
+                const size_t numProbes = static_cast<size_t>(volumeDesc.probeCounts.x) * volumeDesc.probeCounts.y * volumeDesc.probeCounts.z;
+                ps.generation.assign(numProbes, 0);
+                ps.cached.assign(numProbes, 0);
+                ps.pending.assign(numProbes, 0);
+                ps.mode.assign(numProbes, PROBE_SKIP);
+                ps.lastUpdate.assign(numProbes, 0);
+                ps.queue.clear();
+                ps.started = false;
+            #ifdef GFX_NAME_OBJECTS
+                ps.schedule->SetName((L"DDGIVolume[" + std::to_wstring(volumeDesc.index) + L"], Probe Schedule").c_str());
+                ps.hitCache[0]->SetName((L"DDGIVolume[" + std::to_wstring(volumeDesc.index) + L"], Ray Hit Cache 0").c_str());
+                ps.hitCache[1]->SetName((L"DDGIVolume[" + std::to_wstring(volumeDesc.index) + L"], Ray Hit Cache 1").c_str());
+            #endif
+                return true;
+            }
+
+            void DestroyProbeSchedule(Resources& resources, size_t volumeIndex)
+            {
+                if (volumeIndex >= resources.probeSchedules.size()) return;
+                Resources::ProbeSchedule& ps = resources.probeSchedules[volumeIndex];
+                if (ps.upload) ps.upload->Unmap(0, nullptr);
+                SAFE_RELEASE(ps.upload);
+                SAFE_RELEASE(ps.schedule);
+                SAFE_RELEASE(ps.hitCache[0]);
+                SAFE_RELEASE(ps.hitCache[1]);
+                ps = Resources::ProbeSchedule();
+            }
+
+            // A probe's index (as the shaders' DDGIGetProbeIndex, Y-up: x, then z, then y planes) from its coordinates
+            static inline uint32_t ScheduleProbeIndex(int x, int y, int z, const rtxgi::int3& counts)
+            {
+                return static_cast<uint32_t>(x + counts.x * (z + counts.z * y));
+            }
+
+            /**
+             * Chooses this frame's probes, for every volume: a budget of probes by priority (Assassin's Creed: Valhalla's
+             * probe selection). 1) New probes (those a scroll brought in, then any never traced), all of them, over the
+             * budget if need be; 2) of what is left, traceShare traced in turn, round robin over all probes from the biggest
+             * (coarsest) cascade; 3) the rest lit again from their cached hits, round robin the same way. A traced probe's
+             * rays turn (its generation), and a probe's hysteresis follows the frames since its last update.
+             * The probes are counted in storage order (the scrolled index), as the shaders find them.
+             */
+            void ScheduleProbes(Globals& d3d, Resources& resources, const Configs::Config& config)
+            {
+                const UINT numVolumes = static_cast<UINT>(resources.volumes.size());
+                const uint64_t frame = d3d.frameNumber;
+
+                // The volumes, biggest first (cascades are finest first)
+                std::vector<UINT> order(numVolumes);
+                for (UINT i = 0; i < numVolumes; i++) order[i] = numVolumes - 1 - i;
+
+                uint64_t totalProbes = 0;
+                for (UINT v = 0; v < numVolumes; v++)
+                {
+                    Resources::ProbeSchedule& ps = resources.probeSchedules[v];
+                    std::fill(ps.mode.begin(), ps.mode.end(), static_cast<uint8_t>(PROBE_SKIP));
+                    ps.history.assign(ps.mode.size(), -1.f);
+                    totalProbes += ps.mode.size();
+                }
+
+                // A new probe is traced a few times before it joins the round robin: relocation moves it a step a trace,
+                // and its first irradiance has no history
+                const uint8_t newTraces = static_cast<uint8_t>(std::clamp<uint32_t>(config.ddgi.acNewTraces, 1u, 16u));
+
+                // Never traced probes wait in the queue (every probe, when the schedule starts)
+                for (UINT oi = 0; oi < numVolumes; oi++)
+                {
+                    Resources::ProbeSchedule& ps = resources.probeSchedules[order[oi]];
+                    if (ps.started) continue;
+                    ps.started = true;
+                    ps.queue.clear();
+                    for (uint32_t p = 0; p < ps.mode.size(); p++) { ps.cached[p] = 0; ps.pending[p] = newTraces; ps.queue.push_back(p); ps.lastUpdate[p] = frame; }
+                    DDGIVolume* volume = static_cast<DDGIVolume*>(resources.volumes[order[oi]]);
+                    ps.startOrigin = volume->GetOrigin();
+                    ps.gridBase = { 0, 0, 0 };
+                }
+
+                const UINT budget = std::max(1u, config.ddgi.acProbeBudget);
+                UINT counts[3] = {};
+
+                // 1) New probes: every one, whatever the budget (fresh probes are rebuilt in full). Each is visited once a
+                // frame: those with traces left go to the back of the queue, for the next frame.
+                for (UINT oi = 0; oi < numVolumes; oi++)
+                {
+                    Resources::ProbeSchedule& ps = resources.probeSchedules[order[oi]];
+                    for (size_t n = ps.queue.size(); n > 0; n--)
+                    {
+                        const uint32_t p = ps.queue.front();
+                        ps.queue.pop_front();
+                        if (!ps.pending[p] || ps.mode[p] != PROBE_SKIP) continue;
+                        ps.mode[p] = PROBE_NEW;
+                        counts[0]++;
+                        // Its new traces average evenly (history 0, 1/2, 2/3, ...): they come a frame or so apart,
+                        // where the volume's hysteresis would leave the first, noisy one in place
+                        const float j = static_cast<float>(newTraces - ps.pending[p] + 1);
+                        ps.history[p] = (j - 1.f) / j;
+                        if (--ps.pending[p] > 0) ps.queue.push_back(p);
+                    }
+                }
+
+                // 2) Traced (the probes' hits as they are now), round robin; 3) lit again, round robin
+                const UINT rest = budget > counts[0] ? budget - counts[0] : 0;
+                const UINT traceBudget = static_cast<UINT>(rest * std::clamp(config.ddgi.acTraceShare, 0.f, 1.f) + 0.5f);
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    const UINT passBudget = pass == 0 ? traceBudget : rest - counts[1];
+                    uint64_t& cursor = pass == 0 ? resources.acTraceCursor : resources.acRelightCursor;
+                    UINT& count = counts[1 + pass];
+                    for (uint64_t visited = 0; visited < totalProbes && count < passBudget; visited++)
+                    {
+                        // The cursor's probe, counting the volumes biggest first
+                        uint64_t c = cursor++ % totalProbes;
+                        UINT oi = 0;
+                        while (c >= resources.probeSchedules[order[oi]].mode.size()) { c -= resources.probeSchedules[order[oi]].mode.size(); oi++; }
+                        Resources::ProbeSchedule& ps = resources.probeSchedules[order[oi]];
+                        const uint32_t p = static_cast<uint32_t>(c);
+                        // (a probe with no hits cached can only be traced: it leaves the new probes' queue)
+                        if (ps.mode[p] != PROBE_SKIP || (pass == 1 && !ps.cached[p])) continue;
+                        ps.mode[p] = pass == 0 ? PROBE_TRACE : PROBE_RELIGHT;
+                        if (ps.pending[p]) ps.pending[p]--;  // one of its new traces (its queue entry stays)
+                        count++;
+                    }
+                }
+
+                // A traced probe's rays turn; the schedule's texels for the GPU
+                for (UINT v = 0; v < numVolumes; v++)
+                {
+                    Resources::ProbeSchedule& ps = resources.probeSchedules[v];
+                    DDGIVolume* volume = static_cast<DDGIVolume*>(resources.volumes[v]);
+                    const rtxgi::int3 pc = volume->GetProbeCounts();
+                    UINT8* slot = ps.uploadPtr + ps.uploadSlotBytes * d3d.frameIndex;
+                    for (uint32_t p = 0; p < ps.mode.size(); p++)
+                    {
+                        const uint8_t mode = ps.mode[p];
+                        float frames = 0.f;
+                        if (mode != PROBE_SKIP)
+                        {
+                            if (mode == PROBE_TRACE || mode == PROBE_NEW) { ps.generation[p]++; ps.cached[p] = 1; }
+                            frames = static_cast<float>(std::min<uint64_t>(frame - ps.lastUpdate[p], 1024));
+                            ps.lastUpdate[p] = frame;
+                        }
+                        // The probe's texel (DDGIGetProbeTexelCoords, Y-up): x, z in the slice, y the slice
+                        const UINT x = p % pc.x, z = (p / pc.x) % pc.z, y = p / (pc.x * pc.z);
+                        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = ps.footprints[y];
+                        uint32_t* texel = reinterpret_cast<uint32_t*>(slot + fp.Offset + z * fp.Footprint.RowPitch + x * 16);
+                        texel[0] = mode;
+                        texel[1] = ps.generation[p];
+                        memcpy(&texel[2], &frames, 4);
+                        memcpy(&texel[3], &ps.history[p], 4);
+                    }
+                    ps.copy = true;
+                }
+
+                // Probes a scroll brings in wait for the next frame (this frame's blending clears them)
+                for (UINT v = 0; v < numVolumes; v++)
+                {
+                    Resources::ProbeSchedule& ps = resources.probeSchedules[v];
+                    DDGIVolume* volume = static_cast<DDGIVolume*>(resources.volumes[v]);
+                    // Grid coordinate 0's place in cells (from the (effective) origin, which the SDK keeps as it folds the
+                    // offsets back to 0)
+                    const rtxgi::float3 origin = volume->GetOrigin();
+                    const rtxgi::float3 spacing = volume->GetDesc().probeSpacing;
+                    const rtxgi::int3 base = { static_cast<int>(std::floor((origin.x - ps.startOrigin.x) / spacing.x + 0.5f)),
+                                               static_cast<int>(std::floor((origin.y - ps.startOrigin.y) / spacing.y + 0.5f)),
+                                               static_cast<int>(std::floor((origin.z - ps.startOrigin.z) / spacing.z + 0.5f)) };
+                    if (base.x == ps.gridBase.x && base.y == ps.gridBase.y && base.z == ps.gridBase.z) continue;
+                    const rtxgi::int3 offsets = volume->GetScrollOffsets();
+                    const rtxgi::int3 pc = volume->GetProbeCounts();
+                    const rtxgi::int3 old = ps.gridBase;
+                    ps.gridBase = base;
+                    for (int y = 0; y < pc.y; y++)
+                    for (int z = 0; z < pc.z; z++)
+                    for (int x = 0; x < pc.x; x++)
+                    {
+                        // New if its place was not in the grid before
+                        const int ax = x + base.x, ay = y + base.y, az = z + base.z;
+                        const bool inside = ax >= old.x && ax < old.x + pc.x && ay >= old.y && ay < old.y + pc.y && az >= old.z && az < old.z + pc.z;
+                        if (inside) continue;
+                        const int sx = ((x + offsets.x) % pc.x + pc.x) % pc.x;
+                        const int sy = ((y + offsets.y) % pc.y + pc.y) % pc.y;
+                        const int sz = ((z + offsets.z) % pc.z + pc.z) % pc.z;
+                        const uint32_t p = ScheduleProbeIndex(sx, sy, sz, pc);
+                        ps.cached[p] = 0;
+                        if (!ps.pending[p]) ps.queue.push_back(p);
+                        ps.pending[p] = newTraces;
+                        ps.lastUpdate[p] = frame;
+                    }
+                }
+
+                memcpy(resources.acCounts, counts, sizeof(counts));
+                resources.acNewWindow += counts[0];
+            }
+
+            /**
+             * Copies this frame's probe schedules to the GPU (before the probe rays).
+             */
+            void CopyProbeSchedules(Globals& d3d, Resources& resources)
+            {
+                std::vector<D3D12_RESOURCE_BARRIER> barriers;
+                for (Resources::ProbeSchedule& ps : resources.probeSchedules)
+                {
+                    if (!ps.copy || !ps.schedule) continue;
+                    D3D12_RESOURCE_BARRIER barrier = {};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition.pResource = ps.schedule;
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    barriers.push_back(barrier);
+                }
+                if (barriers.empty()) return;
+                d3d.cmdList[d3d.frameIndex]->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+                for (Resources::ProbeSchedule& ps : resources.probeSchedules)
+                {
+                    if (!ps.copy || !ps.schedule) continue;
+                    for (UINT s = 0; s < ps.slices; s++)
+                    {
+                        D3D12_TEXTURE_COPY_LOCATION dst = {};
+                        dst.pResource = ps.schedule;
+                        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                        dst.SubresourceIndex = s;
+                        D3D12_TEXTURE_COPY_LOCATION src = {};
+                        src.pResource = ps.upload;
+                        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                        src.PlacedFootprint = ps.footprints[s];
+                        src.PlacedFootprint.Offset += ps.uploadSlotBytes * d3d.frameIndex;
+                        d3d.cmdList[d3d.frameIndex]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                    }
+                }
+                for (D3D12_RESOURCE_BARRIER& b : barriers) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                d3d.cmdList[d3d.frameIndex]->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+                for (Resources::ProbeSchedule& ps : resources.probeSchedules) ps.copy = false;
+            }
 
         #if !RTXGI_DDGI_RESOURCE_MANAGEMENT
             /**
@@ -148,8 +454,8 @@ namespace Graphics
                 // Create the resource descriptors
                 {
                     D3D12_CPU_DESCRIPTOR_HANDLE srvHandle, uavHandle;
-                    D3D12_CPU_DESCRIPTOR_HANDLE heapStart = volumeResources.descriptorHeap.resources->GetCPUDescriptorHandleForHeapStart();
-                    D3D12_CPU_DESCRIPTOR_HANDLE rtvHeapStart = resources.rtvDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
+                    D3D12_CPU_DESCRIPTOR_HANDLE heapStart = rtxgi::HeapStartCPU(volumeResources.descriptorHeap.resources);
+                    D3D12_CPU_DESCRIPTOR_HANDLE rtvHeapStart = rtxgi::HeapStartCPU(resources.rtvDescriptorHeap);
 
                     UINT rtvDescSize = d3d.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
@@ -239,6 +545,9 @@ namespace Graphics
                         d3d.device->CreateShaderResourceView(volumeResources.unmanaged.probeVariabilityAverage, &srvDesc, srvHandle);
                     }
                 }
+
+                // The probe schedule and ray hit cache (Assassin's Creed style probe updates, off until chosen)
+                if (!CreateProbeSchedule(d3d, resources, volumeDesc, volumeResources.descriptorHeap.resources, volumeResources.descriptorHeap.entrySize, log)) return false;
 
                 // Set or create the root signature
                 {
@@ -388,6 +697,7 @@ namespace Graphics
                 if (volume->GetProbeVariability()) volume->GetProbeVariability()->Release();
                 if (volume->GetProbeVariabilityAverage()) volume->GetProbeVariabilityAverage()->Release();
                 if (volume->GetProbeVariabilityReadback()) volume->GetProbeVariabilityReadback()->Release();
+                DestroyProbeSchedule(resources, volumeIndex);
 
                 // Release PSOs
                 if (volume->GetProbeBlendingIrradiancePSO()) volume->GetProbeBlendingIrradiancePSO()->Release();
@@ -430,6 +740,7 @@ namespace Graphics
                 volumeDesc.probeNumDistanceTexels = config.probeNumDistanceTexels;
                 volumeDesc.probeNumDistanceInteriorTexels = (config.probeNumDistanceTexels - 2);
                 volumeDesc.probeHysteresis = config.probeHysteresis;
+                volumeDesc.probeBlendingUnbiased = config.unbiasedBlend;
                 volumeDesc.probeNormalBias = config.probeNormalBias;
                 volumeDesc.probeViewBias = config.probeViewBias;
                 volumeDesc.probeMaxRayDistance = config.probeMaxRayDistance;
@@ -497,6 +808,10 @@ namespace Graphics
                 descHeap.resourceIndices.probeVariabilitySRVIndex = DescriptorHeapOffsets::SRV_DDGI_VOLUME_TEX2DARRAY + (volumeDesc.index * rtxgi::GetDDGIVolumeNumTex2DArrayDescriptors()) + 4;
                 descHeap.resourceIndices.probeVariabilityAverageUAVIndex = DescriptorHeapOffsets::UAV_DDGI_VOLUME_TEX2DARRAY + (volumeDesc.index * rtxgi::GetDDGIVolumeNumTex2DArrayDescriptors()) + 5;
                 descHeap.resourceIndices.probeVariabilityAverageSRVIndex = DescriptorHeapOffsets::SRV_DDGI_VOLUME_TEX2DARRAY + (volumeDesc.index * rtxgi::GetDDGIVolumeNumTex2DArrayDescriptors()) + 5;
+                descHeap.resourceIndices.probeScheduleUAVIndex = 0xFFFFFFFF;  // per-probe scheduling off (see Update())
+                descHeap.resourceIndices.probeScheduleSRVIndex = 0xFFFFFFFF;
+                descHeap.resourceIndices.rayHitCacheUAVIndex = 0xFFFFFFFF;
+                descHeap.resourceIndices.rayHitCacheSRVIndex = 0xFFFFFFFF;
 
                 // Set the volume constants structured buffer pointers and size
                 volumeResources.constantsBuffer = resources.volumeConstantsSTB;
@@ -534,6 +849,10 @@ namespace Graphics
                 resourceIndices.probeVariabilitySRVIndex = (volumeDesc.index * rtxgi::GetDDGIVolumeNumTex2DArrayDescriptors()) + 4;
                 resourceIndices.probeVariabilityAverageUAVIndex = (volumeDesc.index * rtxgi::GetDDGIVolumeNumTex2DArrayDescriptors()) + 5;
                 resourceIndices.probeVariabilityAverageSRVIndex = (volumeDesc.index * rtxgi::GetDDGIVolumeNumTex2DArrayDescriptors()) + 5;
+                resourceIndices.probeScheduleUAVIndex = 0xFFFFFFFF;  // per-probe scheduling off (see Update())
+                resourceIndices.probeScheduleSRVIndex = 0xFFFFFFFF;
+                resourceIndices.rayHitCacheUAVIndex = 0xFFFFFFFF;
+                resourceIndices.rayHitCacheSRVIndex = 0xFFFFFFFF;
 
             #if RTXGI_DDGI_RESOURCE_MANAGEMENT
                 // Enable "Managed Mode", the RTXGI SDK creates graphics objects
@@ -789,6 +1108,11 @@ namespace Graphics
                     Shaders::AddDefine(resources.rtShaders.rgs, L"CONSTS_SPACE", L"space1");  // for DDGIRootConstants, see Direct3D12.cpp::CreateGlobalRootSignature(...)
                     Shaders::AddDefine(resources.rtShaders.rgs, L"RTXGI_BINDLESS_TYPE", std::to_wstring(RTXGI_BINDLESS_TYPE));
                     Shaders::AddDefine(resources.rtShaders.rgs, L"RTXGI_COORDINATE_SYSTEM", std::to_wstring(RTXGI_COORDINATE_SYSTEM));
+                    // (a hit's bounce light, and what lies past a ray's end, come from all the cascades)
+                    Shaders::AddDefine(resources.rtShaders.rgs, L"RTXGI_DDGI_NUM_VOLUMES", std::to_wstring(numVolumes));
+                    Shaders::AddDefine(resources.rtShaders.rgs, L"DDGI_CASCADES", resources.cascades ? L"1" : L"0");
+                    // RTXGI_LIGHTS_ALL=1 (testing): a shadow ray to every light at a probe ray's hit
+                    Shaders::AddDefine(resources.rtShaders.rgs, L"PROBE_LIGHTS_ALL", std::getenv("RTXGI_LIGHTS_ALL") ? L"1" : L"0");
                     CHECK(Shaders::Compile(d3d.shaderCompiler, resources.rtShaders.rgs), "compile DDGI probe tracing ray generation shader!\n", log);
                 }
 
@@ -838,9 +1162,50 @@ namespace Graphics
                     Shaders::AddDefine(resources.indirectCS, L"RTXGI_BINDLESS_TYPE", std::to_wstring(RTXGI_BINDLESS_TYPE));
                     Shaders::AddDefine(resources.indirectCS, L"RTXGI_COORDINATE_SYSTEM", std::to_wstring(RTXGI_COORDINATE_SYSTEM));
                     Shaders::AddDefine(resources.indirectCS, L"RTXGI_DDGI_NUM_VOLUMES", std::to_wstring(numVolumes));
+                    Shaders::AddDefine(resources.indirectCS, L"DDGI_CASCADES", resources.cascades ? L"1" : L"0");
                     Shaders::AddDefine(resources.indirectCS, L"THGP_DIM_X", L"8");
                     Shaders::AddDefine(resources.indirectCS, L"THGP_DIM_Y", L"4");
                     CHECK(Shaders::Compile(d3d.shaderCompiler, resources.indirectCS), "compile indirect lighting compute shader!\n", log);
+                }
+
+                // RTXGI_DX11_REF_CHECK: compile the Direct3D 11 path's shaders with this compiler, unmodified, as a check
+                // that they are whole: the reference probe tracing shader (shaders/dx11) in its three passes, and the SDK's
+                // probe update shaders under RTXGI_DDGI_SM50 with fixed registers. (DXC's lowest profile is cs_6_0: this
+                // is not FXC's cs_5_0. tools/check-sm50.sh compiles the same to cs_5_0 with vkd3d-compiler.)
+                if (std::getenv("RTXGI_DX11_REF_CHECK"))
+                {
+                    const auto check = [&](const std::string& name, const std::wstring& file, const wchar_t* entry, const std::vector<std::pair<std::wstring, std::wstring>>& defines)
+                    {
+                        Shaders::ShaderProgram program;
+                        program.filepath = file;
+                        program.entryPoint = entry;
+                        program.targetProfile = L"cs_6_0";
+                        Shaders::AddDefine(program, L"RTXGI_COORDINATE_SYSTEM", std::to_wstring(RTXGI_COORDINATE_SYSTEM));
+                        for (const auto& define : defines) Shaders::AddDefine(program, define.first, define.second);
+                        const bool ok = Shaders::Compile(d3d.shaderCompiler, program);
+                        log << "Direct3D 11 path shader " << name << " (cs_6_0 with DXC): " << (ok ? "compiled, " + std::to_string(program.bytecode->GetBufferSize()) + " bytes" : std::string("FAILED")) << "\n";
+                        program.Release();
+                    };
+                    for (int pass = 0; pass < 3; pass++)
+                    {
+                        check("trace pass " + std::to_string(pass), root + L"shaders/dx11/ProbeTraceCS_DX11.hlsl", L"CS", { { L"SW_TRACE_PASS", std::to_wstring(pass) } });
+                    }
+                    const std::wstring sdk = std::wstring(d3d.shaderCompiler.rtxgi.begin(), d3d.shaderCompiler.rtxgi.end()) + L"shaders/ddgi/";
+                    const std::vector<std::pair<std::wstring, std::wstring>> fixed = {
+                        { L"RTXGI_DDGI_SM50", L"1" }, { L"RTXGI_DDGI_SM50_SCHEDULE", L"1" }, { L"RTXGI_DDGI_BINDLESS_RESOURCES", L"0" }, { L"RTXGI_DDGI_SHADER_REFLECTION", L"1" },
+                        { L"RTXGI_DDGI_USE_SHADER_CONFIG_FILE", L"0" }, { L"RTXGI_DDGI_RESOURCE_MANAGEMENT", L"0" }, { L"RTXGI_DDGI_DEBUG_PROBE_INDEXING", L"0" },
+                        { L"RTXGI_DDGI_DEBUG_OCTAHEDRAL_INDEXING", L"0" }, { L"RTXGI_DDGI_DEBUG_BORDER_COPY_INDEXING", L"0" }, { L"RTXGI_PUSH_CONSTS_TYPE", L"1" }, { L"RTXGI_BINDLESS_TYPE", L"0" } };
+                    auto blend = fixed;
+                    blend.insert(blend.end(), { { L"RTXGI_DDGI_BLEND_RAYS_PER_PROBE", L"256" }, { L"RTXGI_DDGI_BLEND_SHARED_MEMORY", L"1" }, { L"RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY", L"0" }, { L"RTXGI_DDGI_BLEND_UNBIASED", L"1" } });
+                    auto irradiance = blend, distance = blend;
+                    irradiance.insert(irradiance.end(), { { L"RTXGI_DDGI_BLEND_RADIANCE", L"1" }, { L"RTXGI_DDGI_PROBE_NUM_TEXELS", L"8" }, { L"RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS", L"6" } });
+                    distance.insert(distance.end(), { { L"RTXGI_DDGI_BLEND_RADIANCE", L"0" }, { L"RTXGI_DDGI_PROBE_NUM_TEXELS", L"16" }, { L"RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS", L"14" } });
+                    check("blend irradiance", sdk + L"ProbeBlendingCS.hlsl", L"DDGIProbeBlendingCS", irradiance);
+                    check("blend distance", sdk + L"ProbeBlendingCS.hlsl", L"DDGIProbeBlendingCS", distance);
+                    check("relocation", sdk + L"ProbeRelocationCS.hlsl", L"DDGIProbeRelocationCS", fixed);
+                    check("relocation reset", sdk + L"ProbeRelocationCS.hlsl", L"DDGIProbeRelocationResetCS", fixed);
+                    check("classification", sdk + L"ProbeClassificationCS.hlsl", L"DDGIProbeClassificationCS", fixed);
+                    check("classification reset", sdk + L"ProbeClassificationCS.hlsl", L"DDGIProbeClassificationResetCS", fixed);
                 }
 
                 return true;
@@ -861,6 +1226,47 @@ namespace Graphics
                     &resources.rtpso,
                     &resources.rtpsoInfo),
                     "create DDGI RTPSO!\n", log);
+
+                // The same ray generation shader as a compute shader, for software ray tracing
+                CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders, 32, 1, resources.swCS, &resources.swPSO), "create DDGI software ray tracing PSO!\n", log);
+
+                // Cluster LOD: probe rays on the cut's one BVH
+                {
+                    // RTXGI_SW_PROFILE (timing only): bit 0 no direct lighting (no shadow rays), bit 1 no irradiance from the probes
+                    const char* profileEnv = getenv("RTXGI_SW_PROFILE");
+                    const std::wstring profile = std::to_wstring(profileEnv ? atoi(profileEnv) : 0);
+                    CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders.rgs, resources.rtShaders.rgs.filepath, resources.rtShaders.rgs.entryPoint,
+                        L"SWClusterCHS", L"SWClusterAHS", resources.rtShaders.miss.entryPoint, 32, 1, resources.swClusterFlatCS, &resources.swClusterFlatPSO,
+                        { { L"SW_PROFILE", profile }, { L"RTXGI_DDGI_SM50", d3d.dx11Compatible ? L"1" : L"0" }, { L"SW_CLUSTER_FLAT", L"1" }, { L"SW_DX11", d3d.dx11Compatible ? L"1" : L"0" }, { L"SW_CLUSTER_BAKED", d3d.clusterBaked ? L"1" : L"0" }, { L"SW_CLUSTER_ALPHA", std::to_wstring(d3d.clusterAlpha) } }),
+                        "create DDGI cluster LOD single BVH probe trace PSO!\n", log);
+                }
+
+                // The ray tracing proxy: probe rays against it, and its albedo bake
+                {
+                    const Shaders::ShaderRTHitGroup& group = resources.rtShaders.hitGroups[0];
+                    CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders.rgs, resources.rtShaders.rgs.filepath, resources.rtShaders.rgs.entryPoint,
+                        L"SWProxyCHS", L"SWProxyDitherAHS", resources.rtShaders.miss.entryPoint, SW_PROXY_PROBE_GROUP, 1, resources.swProxyCS, &resources.swProxyPSO, { { L"SW_PROXY", L"1" }, { L"SW_MERGED_VOLUMES", L"1" } }),
+                        "create DDGI proxy probe trace PSO!\n", log);
+                    const std::wstring clusterBakeFile = std::wstring(d3d.shaderCompiler.root.begin(), d3d.shaderCompiler.root.end()) + L"shaders/ClusterBakeRGS.hlsl";
+                    CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders.rgs, clusterBakeFile, L"ClusterAttrBake",
+                        group.chs.entryPoint, group.ahs.entryPoint, resources.rtShaders.miss.entryPoint, 64, 1, resources.clusterBakeCS, &resources.clusterBakePSO),
+                        "create the cluster LOD attribute bake PSO!\n", log);
+                    const std::wstring file = std::wstring(d3d.shaderCompiler.root.begin(), d3d.shaderCompiler.root.end()) + L"shaders/ProxyBakeRGS.hlsl";
+                    // It projects each proxy level onto the full TinyBVH with the probe rays' hit shaders, within twice
+                    // the level's simplification error
+                    CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders.rgs, file, L"ProxyBake",
+                        group.chs.entryPoint, group.ahs.entryPoint, resources.rtShaders.miss.entryPoint, 64, 1, resources.proxyBakeCS, &resources.proxyBakePSO,
+                        { { L"SW_PROXY_ERROR", std::to_wstring(d3d.proxyError) + L"f" }, { L"SW_BAKE_FOOTPRINT", d3d.proxyBakeFootprint ? L"1" : L"0" } }),
+                        "create the ray tracing proxy bake PSO!\n", log);
+                    const wchar_t* weldEntries[3] = { L"ProxyWeldClear", L"ProxyWeld", L"ProxyWeldApply" };
+                    for (int pass = 0; pass < 3; pass++)
+                    {
+                        CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.rtShaders.rgs, file, weldEntries[pass],
+                            group.chs.entryPoint, group.ahs.entryPoint, resources.rtShaders.miss.entryPoint, 64, 1, resources.proxyWeldCS[pass], &resources.proxyWeldPSO[pass],
+                            { { L"SW_PROXY_ERROR", std::to_wstring(d3d.proxyError) + L"f" } }), "create the ray tracing proxy shared point PSO!\n", log);
+                        d3dResources.swProxyWeldPSO[pass] = resources.proxyWeldPSO[pass];
+                    }
+                }
 
             #ifdef GFX_NAME_OBJECTS
                 resources.rtpso->SetName(L"DDGI RTPSO");
@@ -936,7 +1342,7 @@ namespace Graphics
 
                 // Entry 0: Ray Generation Shader and descriptor heap pointer
                 memcpy(pData, resources.rtpsoInfo->GetShaderIdentifier(resources.rtShaders.rgs.exportName.c_str()), shaderIdSize);
-                *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart();
+                *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = rtxgi::HeapStartGPU(d3dResources.srvDescHeap);
                 resources.shaderTableRGSStartAddress = resources.shaderTable->GetGPUVirtualAddress();
 
                 // Entry 1: Miss Shader
@@ -950,8 +1356,8 @@ namespace Graphics
                 {
                     pData += resources.shaderTableRecordSize;
                     memcpy(pData, resources.rtpsoInfo->GetShaderIdentifier(resources.rtShaders.hitGroups[hitGroupIndex].exportName), shaderIdSize);
-                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart();
-                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize + 8) = d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart();
+                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize) = rtxgi::HeapStartGPU(d3dResources.srvDescHeap);
+                    *reinterpret_cast<D3D12_GPU_DESCRIPTOR_HANDLE*>(pData + shaderIdSize + 8) = rtxgi::HeapStartGPU(d3dResources.samplerDescHeap);
                 }
                 resources.shaderTableHitGroupTableStartAddress = resources.shaderTableMissTableStartAddress + resources.shaderTableMissTableSize;
                 resources.shaderTableHitGroupTableSize = static_cast<uint32_t>(resources.rtShaders.hitGroups.size()) * resources.shaderTableRecordSize;
@@ -981,6 +1387,10 @@ namespace Graphics
                 PIXBeginEvent(d3d.cmdList[d3d.frameIndex], PIX_COLOR(GFX_PERF_MARKER_GREEN), "Ray Trace DDGIVolumes");
             #endif
 
+                // The ray tracing proxy takes the probe rays when on and built (it is built over a few frames)
+                const bool proxyWanted = d3d.softwareRT && d3d.softwareProxy;
+                bool proxy = false;
+
                 // Set the descriptor heaps
                 ID3D12DescriptorHeap* ppHeaps[] = { d3dResources.srvDescHeap, d3dResources.samplerDescHeap };
                 d3d.cmdList[d3d.frameIndex]->SetDescriptorHeaps(_countof(ppHeaps), ppHeaps);
@@ -999,13 +1409,27 @@ namespace Graphics
 
                 // Set the root parameter descriptor tables
             #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_RESOURCE_ARRAYS
-                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart());
-                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart());
+                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, rtxgi::HeapStartGPU(d3dResources.samplerDescHeap));
+                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, rtxgi::HeapStartGPU(d3dResources.srvDescHeap));
             #endif
 
                 // Set the RTPSO
-                d3d.cmdList[d3d.frameIndex]->SetPipelineState1(resources.rtpso);
+                if (!d3d.softwareRT) d3d.cmdList[d3d.frameIndex]->SetPipelineState1(resources.rtpso);
 
+                if (proxyWanted) proxy = UpdateSoftwareProxy(d3d, d3dResources, resources.proxyBakePSO, *resources.log) && d3d.softwareProxy;
+
+                // Cluster LOD: one BVH over the cut, rebuilt lazily on a worker thread (once one is live it takes the
+                // probe rays over the proxy)
+                bool clusters = false;
+                if (d3d.softwareRT && d3d.softwareClusters && resources.swClusterFlatPSO)
+                {
+                    BakeClusterAttributes(d3d, d3dResources, resources.clusterBakePSO);
+                    // (the cells were brought up to date before the top level was written: UpdateClusterCells)
+                    clusters = d3dResources.swClusterFlatLive;
+
+
+                    if (clusters) proxy = false;
+                }
                 // Describe the shader table
                 D3D12_DISPATCH_RAYS_DESC desc = {};
                 desc.RayGenerationShaderRecord.StartAddress = resources.shaderTableRGSStartAddress;
@@ -1024,6 +1448,22 @@ namespace Graphics
                 D3D12_RESOURCE_BARRIER barrier = {};
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
 
+                // Proxy probe rays: one launch for all the volumes when their indices run on and their ray dispatch sizes
+                // match (the cascades do), their planes stacked in z (SW_MERGED_VOLUMES); separate launches leave the
+                // GPU idle between them
+                bool mergedVolumes = proxy && resources.selectedVolumes.size() > 1;
+                if (mergedVolumes)
+                {
+                    UINT w0, h0, d0;
+                    resources.selectedVolumes[0]->GetRayDispatchDimensions(w0, h0, d0);
+                    for (UINT i = 1; i < static_cast<UINT>(resources.selectedVolumes.size()) && mergedVolumes; i++)
+                    {
+                        UINT w, h, d;
+                        resources.selectedVolumes[i]->GetRayDispatchDimensions(w, h, d);
+                        mergedVolumes = (w == w0 && h == h0 && d == d0) && resources.selectedVolumes[i]->GetIndex() == resources.selectedVolumes[0]->GetIndex() + i;
+                    }
+                }
+
                 // Trace probe rays for each volume
                 for(UINT volumeIndex = 0; volumeIndex < static_cast<UINT>(resources.selectedVolumes.size()); volumeIndex++)
                 {
@@ -1036,8 +1476,26 @@ namespace Graphics
                     // Get the ray dispatch dimensions
                     volume->GetRayDispatchDimensions(desc.Width, desc.Height, desc.Depth);
 
-                    // Dispatch the rays
-                    d3d.cmdList[d3d.frameIndex]->DispatchRays(&desc);
+                    // Dispatch the rays (RTXGI_TRACE_REPEAT=<n>, measurement: n times (0: skipped), the trace's cost isolated by the difference)
+                    static const int traceRepeat = std::getenv("RTXGI_TRACE_REPEAT") ? (std::max)(0, std::atoi(std::getenv("RTXGI_TRACE_REPEAT"))) : 1; // 0: no trace at all
+                    for (int repeat = 0; repeat < traceRepeat; repeat++)
+                    {
+                    if (proxy && mergedVolumes)
+                    {
+                        if (volumeIndex == 0)
+                        {
+                            // dims.z is a volume's planes; the launch covers them all
+                            const UINT consts[4] = { desc.Width, desc.Height, desc.Depth, d3dResources.swProxyNodesIndex };
+                            d3d.cmdList[d3d.frameIndex]->SetComputeRoot32BitConstants(d3dResources.swRootParamIndex, 4, consts, 0);
+                            d3d.cmdList[d3d.frameIndex]->SetPipelineState(resources.swProxyPSO);
+                            d3d.cmdList[d3d.frameIndex]->Dispatch(DivRoundUp(desc.Width, SW_PROXY_PROBE_GROUP), desc.Height, desc.Depth * static_cast<UINT>(resources.selectedVolumes.size()));
+                        }
+                    }
+                    else if (clusters) DispatchSoftwareRays(d3d, d3dResources, resources.swClusterFlatPSO, desc.Width, desc.Height, desc.Depth, 32, 1, d3dResources.swClusterFlatNodesIndex);
+                    else if (proxy) DispatchSoftwareRays(d3d, d3dResources, resources.swProxyPSO, desc.Width, desc.Height, desc.Depth, SW_PROXY_PROBE_GROUP, 1, d3dResources.swProxyNodesIndex);
+                    else if (d3d.softwareRT) DispatchSoftwareRays(d3d, d3dResources, resources.swPSO, desc.Width, desc.Height, desc.Depth, 32, 1);
+                    else d3d.cmdList[d3d.frameIndex]->DispatchRays(&desc);
+                    }
 
                     // Transition the volume's irradiance, distance, and probe data texture arrays from read-only (non-pixel shader) to read-write (UAV)
                     volume->TransitionResources(d3d.cmdList[d3d.frameIndex], EDDGIExecutionStage::POST_PROBE_TRACE);
@@ -1081,8 +1539,8 @@ namespace Graphics
 
                 // Set the root parameter descriptor tables
             #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_RESOURCE_ARRAYS
-                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart());
-                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart());
+                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(2, rtxgi::HeapStartGPU(d3dResources.samplerDescHeap));
+                d3d.cmdList[d3d.frameIndex]->SetComputeRootDescriptorTable(3, rtxgi::HeapStartGPU(d3dResources.srvDescHeap));
             #endif
 
                 // Set the PSO
@@ -1121,6 +1579,7 @@ namespace Graphics
              */
             bool Initialize(Globals& d3d, GlobalResources& d3dResources, Resources& resources, const Configs::Config& config, Instrumentation::Performance& perf, std::ofstream& log)
             {
+                resources.log = &log;
                 // Validate the SDK version
                 assert(RTXGI_VERSION::major == 1);
                 assert(RTXGI_VERSION::minor == 3);
@@ -1128,6 +1587,7 @@ namespace Graphics
                 assert(std::strcmp(RTXGI_VERSION::getVersionString(), "1.3.7") == 0);
 
                 UINT numVolumes = static_cast<UINT>(config.ddgi.volumes.size());
+                resources.cascades = (Configs::ActiveDDGICascades(config) > 0);
 
                 if (!CreateTextures(d3d, d3dResources, resources, log)) return false;
                 if (!LoadAndCompileShaders(d3d, resources, numVolumes, log)) return false;
@@ -1226,14 +1686,32 @@ namespace Graphics
                         resources.numVolumeVariabilitySamples[config.ddgi.selectedVolume] = 0;
                     }
 
+                    // The cluster LOD cut and the proxy's clipmap shells follow the cascades' centre (the camera)
+                    resources.brixCenter = config.ddgi.cascadeAnchor;
+                    d3d.cascadeAnchor[0] = config.ddgi.cascadeAnchor.x;
+                    d3d.cascadeAnchor[1] = config.ddgi.cascadeAnchor.y;
+                    d3d.cascadeAnchor[2] = config.ddgi.cascadeAnchor.z;
+
                     // Select the active volumes
                     resources.selectedVolumes.clear();
+                    const UINT numCascades = Configs::ActiveDDGICascades(config);
                     for (UINT volumeIndex = 0; volumeIndex < static_cast<UINT>(resources.volumes.size()); volumeIndex++)
                     {
                         // TODO: processing to determine which volumes are in-frustum, active, and prioritized for update / render
 
                         // Get the volume
                         DDGIVolume* volume = static_cast<DDGIVolume*>(resources.volumes[volumeIndex]);
+
+                        // Cascades follow the camera, and with time slicing update one a frame, in turn.
+                        // A cascade that waits keeps its constants and textures as they were: it scrolls on its turn.
+                        if (numCascades > 0)
+                        {
+                            const DirectX::XMFLOAT3& anchor = config.ddgi.cascadeAnchor;
+                            volume->SetScrollAnchor({ anchor.x, anchor.y, anchor.z });
+                            // (a teleport: all the way at once. Every probe is cleared and starts again, below.)
+                            if (d3dResources.swClusterJumped) volume->SetProbeScrollSnap();
+                            if (config.ddgi.cascadeTimeSliced && !config.ddgi.acProbeUpdates && (d3d.frameNumber % numCascades) != volumeIndex) continue;
+                        }
 
                         // If the scene's lights, skylight, or geometry have changed *or* the volume moves *or* the probes are reset, reset the variability
                         if (config.ddgi.volumes[volumeIndex].clearProbeVariability) resources.numVolumeVariabilitySamples[volumeIndex] = 0;
@@ -1242,7 +1720,10 @@ namespace Graphics
                         // Enforce a minimum of 16 samples to filter out early outliers
                         const uint32_t MinimumVariabilitySamples = 16;
                         float volumeAverageVariability = volume->GetVolumeAverageVariability();
-                        bool isConverged = volume->GetProbeVariabilityEnabled()
+                        // Cascades follow the camera: a scroll brings in probes to trace, relocate and classify, so they
+                        // never stop for converging (a converged cascade would keep the probes that scrolled in as they came)
+                        static const bool oldConverge = std::getenv("RTXGI_CASCADE_CONVERGE") != nullptr; // the old behaviour, for comparison
+                        bool isConverged = !config.ddgi.acProbeUpdates && (numCascades == 0 || oldConverge) && volume->GetProbeVariabilityEnabled()
                                                 && (resources.numVolumeVariabilitySamples[volumeIndex]++ > MinimumVariabilitySamples)
                                                 && (volumeAverageVariability < config.ddgi.volumes[config.ddgi.selectedVolume].probeVariabilityThreshold);
 
@@ -1255,6 +1736,39 @@ namespace Graphics
                     {
                         resources.selectedVolumes[volumeIndex]->Update();
                     }
+
+                    // Assassin's Creed style probe updates: every volume, this frame's probes chosen by priority
+                    const bool acOn = config.ddgi.acProbeUpdates && resources.probeSchedules.size() >= resources.volumes.size()
+                                      && resources.selectedVolumes.size() == resources.volumes.size();
+                    for (UINT volumeIndex = 0; volumeIndex < static_cast<UINT>(resources.volumes.size()); volumeIndex++)
+                    {
+                        DDGIVolume* volume = static_cast<DDGIVolume*>(resources.volumes[volumeIndex]);
+                        DDGIVolumeResourceIndices indices = volume->GetResourceIndices();
+                        const UINT scheduleIndex = volumeIndex < resources.probeSchedules.size() ? resources.probeSchedules[volumeIndex].scheduleIndex : 0;
+                        indices.probeScheduleUAVIndex = acOn ? scheduleIndex : 0xFFFFFFFF;
+                        indices.probeScheduleSRVIndex = 0xFFFFFFFF;
+                        indices.rayHitCacheUAVIndex = acOn ? scheduleIndex + 1 : 0xFFFFFFFF;
+                        indices.rayHitCacheSRVIndex = 0xFFFFFFFF;
+                        volume->SetResourceIndices(indices);
+                        if (!acOn && volumeIndex < resources.probeSchedules.size()) resources.probeSchedules[volumeIndex].started = false;
+                    }
+                    // A teleport, or another world (GlobalResources::swClusterJumped): nothing the probes hold is of this
+                    // place. The schedule starts again (every probe new: traced in full, no cached hits, its first
+                    // trace replacing its history), and relocation and classification start from the grid. The
+                    // probes' textures are cleared before this frame's rays (Execute).
+                    if (d3dResources.swClusterJumped)
+                    {
+                        for (Resources::ProbeSchedule& ps : resources.probeSchedules) ps.started = false;
+                        for (size_t v = 0; v < resources.volumes.size(); v++)
+                        {
+                            DDGIVolume* volume = static_cast<DDGIVolume*>(resources.volumes[v]);
+                            if (volume->GetProbeRelocationEnabled()) volume->SetProbeRelocationNeedsReset(true);
+                            if (volume->GetProbeClassificationEnabled()) volume->SetProbeClassificationNeedsReset(true);
+                        }
+                        resources.worldChanges++;
+                    }
+                    if (acOn) ScheduleProbes(d3d, resources, config);
+                    else memset(resources.acCounts, 0, sizeof(resources.acCounts));
 
                 }
                 CPU_TIMESTAMP_END(resources.cpuStat);
@@ -1277,6 +1791,20 @@ namespace Graphics
                     // Upload volume resource indices and constants
                     rtxgi::d3d12::UploadDDGIVolumeResourceIndices(d3d.cmdList[d3d.frameIndex], d3d.frameIndex, numVolumes, resources.selectedVolumes.data());
                     rtxgi::d3d12::UploadDDGIVolumeConstants(d3d.cmdList[d3d.frameIndex], d3d.frameIndex, numVolumes, resources.selectedVolumes.data());
+
+                    // This frame's probe schedules (Assassin's Creed style probe updates)
+                    CopyProbeSchedules(d3d, resources);
+
+                    // After a teleport, or in another world, the probes hold another place's light: they start again,
+                    // before this frame's rays. Relocation and classification too (Update asked for their resets): the
+                    // rays leave from the grid's own points, and every probe traces all its rays.
+                    if (d3dResources.swClusterJumped)
+                    {
+                        for (size_t v = 0; v < resources.volumes.size(); v++) static_cast<DDGIVolume*>(resources.volumes[v])->ClearProbes(d3d.cmdList[d3d.frameIndex]);
+                        rtxgi::d3d12::RelocateDDGIVolumeProbes(d3d.cmdList[d3d.frameIndex], numVolumes, resources.selectedVolumes.data(), true);
+                        rtxgi::d3d12::ClassifyDDGIVolumeProbes(d3d.cmdList[d3d.frameIndex], numVolumes, resources.selectedVolumes.data(), true);
+                    }
+                    d3dResources.swClusterJumped = false;
 
                     // Trace rays from DDGI probes to sample the environment
                     GPU_TIMESTAMP_BEGIN(resources.rtStat->GetGPUQueryBeginIndex());
@@ -1330,6 +1858,17 @@ namespace Graphics
                 resources.rtShaders.Release();
                 resources.indirectCS.Release();
 
+                SAFE_RELEASE(resources.swPSO);
+                resources.swCS.Release();
+                SAFE_RELEASE(resources.swClusterFlatPSO);
+                resources.swClusterFlatCS.Release();
+                SAFE_RELEASE(resources.swProxyPSO);
+                resources.swProxyCS.Release();
+                SAFE_RELEASE(resources.proxyBakePSO);
+                resources.proxyBakeCS.Release();
+                SAFE_RELEASE(resources.clusterBakePSO);
+                resources.clusterBakeCS.Release();
+                for (int pass = 0; pass < 3; pass++) { SAFE_RELEASE(resources.proxyWeldPSO[pass]); resources.proxyWeldCS[pass].Release(); }
                 SAFE_RELEASE(resources.rtpso);
                 SAFE_RELEASE(resources.rtpsoInfo);
                 SAFE_RELEASE(resources.indirectPSO);

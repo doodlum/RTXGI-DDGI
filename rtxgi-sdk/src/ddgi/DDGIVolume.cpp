@@ -25,7 +25,9 @@ namespace rtxgi
     void SetInsertPerfMarkers(bool value) { bInsertPerfMarkers = value; }
 
     int GetDDGIVolumeNumRTVDescriptors() { return 2; }
-    int GetDDGIVolumeNumTex2DArrayDescriptors() { return 6; }
+    // 6 the SDK's, then 3 an application may use for per-probe scheduling (DDGIVolumeResourceIndices: the probe
+    // schedule, and a ray hit cache of 2 texture arrays)
+    int GetDDGIVolumeNumTex2DArrayDescriptors() { return 9; }
     int GetDDGIVolumeNumResourceDescriptors() { return 2 * GetDDGIVolumeNumTex2DArrayDescriptors(); } // Multiplied by 2 to account for UAV *and* SRV descriptors
 
     bool ValidateShaderBytecode(const ShaderBytecode& bytecode)
@@ -418,6 +420,20 @@ namespace rtxgi
             rtxgi::AbsFloor(translation.z / m_desc.probeSpacing.z),
         };
 
+        // At most one plane a frame on each axis: probe blending clears one plane of an axis that scrolls
+        // (DDGIClearScrolledPlane), so a larger step (a fast camera, a teleport) would keep the stale probes of the
+        // others. The volume catches up over the next frames instead.
+        // Except after a teleport (SetProbeScrollSnap): the application clears every probe then (ClearProbes), and
+        // the volume goes to its anchor at once.
+        if (!m_probeScrollSnap)
+        {
+            scroll.x = (scroll.x > 0) ? 1 : ((scroll.x < 0) ? -1 : 0);
+            scroll.y = (scroll.y > 0) ? 1 : ((scroll.y < 0) ? -1 : 0);
+            scroll.z = (scroll.z > 0) ? 1 : ((scroll.z < 0) ? -1 : 0);
+        }
+        const bool snapped = m_probeScrollSnap;
+        m_probeScrollSnap = false;
+
         if (scroll.x != 0)
         {
             m_probeScrollOffsets.x += scroll.x;
@@ -434,6 +450,20 @@ namespace rtxgi
         {
             m_probeScrollOffsets.z += scroll.z;
             m_probeScrollClear[2] = true;
+        }
+
+        // A snap can pass any number of grid widths. The rest of the SDK takes the offsets to be within one width
+        // (ScrollReset folds at exactly one; the shaders' probe indexing adds one width before its modulo): fold the
+        // whole widths into the origin. The effective origin (GetOrigin) and the probes' storage are unchanged.
+        if (snapped)
+        {
+            for (int planeIndex = 0; planeIndex < 3; planeIndex++)
+            {
+                const int widths = m_probeScrollOffsets[planeIndex] / m_desc.probeCounts[planeIndex];
+                if (widths == 0) continue;
+                m_desc.origin[planeIndex] += (float)(widths * m_desc.probeCounts[planeIndex]) * m_desc.probeSpacing[planeIndex];
+                m_probeScrollOffsets[planeIndex] -= widths * m_desc.probeCounts[planeIndex];
+            }
         }
     }
 

@@ -12,7 +12,7 @@
 
 #ifndef __spirv__ // D3D12
 
-    #if RTXGI_DDGI_SHADER_REFLECTION
+    #if RTXGI_DDGI_SHADER_REFLECTION || (defined(RTXGI_DDGI_SM50) && RTXGI_DDGI_SM50 && defined(RTXGI_DDGI_BINDLESS_RESOURCES) && !RTXGI_DDGI_BINDLESS_RESOURCES)
         #define CONSTS_REG_DECL 
     #else
 
@@ -32,7 +32,11 @@
 
     // D3D12 allows multiple root constants across multiple root parameter slots, so this "constant buffer"
     // (of root constants) can be declared here regardless of binding model (bindless or bound)
+#if defined(RTXGI_DDGI_SM50) && RTXGI_DDGI_SM50 && defined(RTXGI_DDGI_BINDLESS_RESOURCES) && !RTXGI_DDGI_BINDLESS_RESOURCES
+    cbuffer DDGIRootConstantsCB : register(b0) { DDGIRootConstants DDGI; };
+#else
     ConstantBuffer<DDGIRootConstants> DDGI CONSTS_REG_DECL;
+#endif
 
     uint GetDDGIVolumeIndex() { return DDGI.volumeIndex; }
     uint GetDDGIVolumeConstantsIndex() { return DDGI.volumeConstantsIndex; }

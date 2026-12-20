@@ -13,3 +13,9 @@
 	path = thirdparty/Vulkan-Headers
 	url = https://github.com/KhronosGroup/Vulkan-Headers.git
 	branch = sdk-1.2.170
+[submodule "thirdparty/tinybvh"]
+	path = thirdparty/tinybvh
+	url = https://github.com/jbikker/tinybvh.git
+[submodule "thirdparty/meshoptimizer"]
+	path = thirdparty/meshoptimizer
+	url = https://github.com/zeux/meshoptimizer

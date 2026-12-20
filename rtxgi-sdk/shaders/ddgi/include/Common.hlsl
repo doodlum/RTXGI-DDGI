@@ -11,6 +11,32 @@
 #ifndef RTXGI_DDGI_COMMON_HLSL
 #define RTXGI_DDGI_COMMON_HLSL
 
+// RTXGI_DDGI_SM50: the probe update shaders written to Shader Model 5.0 (Direct3D 11.0) rules:
+//  - no load from a typed UAV of a multi-channel format: what a pass reads of the texture it writes comes from
+//    a read only view (RTXGI_DDGI_SM50_FIXED: an SRV of a copy made before the pass; with bindless resources, on
+//    Direct3D 12, the UAV itself, so that the same logic can run in the test harness);
+//  - no write to part of a texel (it would be such a load): whole texels are written;
+//  - no thread sync in varying flow control (FXC's X3663/X4026): no early return before a sync;
+//  - RTXGI_DDGI_SM50_FIXED (SM50 with RTXGI_DDGI_BINDLESS_RESOURCES defined as 0): every resource at a fixed register, no register
+//    spaces, no ConstantBuffer<>, no resource arrays.
+#ifndef RTXGI_DDGI_SM50
+#define RTXGI_DDGI_SM50 0
+#endif
+#if RTXGI_DDGI_SM50 && defined(RTXGI_DDGI_BINDLESS_RESOURCES) && !RTXGI_DDGI_BINDLESS_RESOURCES
+#define RTXGI_DDGI_SM50_FIXED 1
+#else
+#define RTXGI_DDGI_SM50_FIXED 0
+#endif
+#ifndef RTXGI_DDGI_SM50_SCHEDULE
+#define RTXGI_DDGI_SM50_SCHEDULE 0 // RTXGI_DDGI_SM50_FIXED: 1 binds the per-probe schedule texture
+#endif
+// A texture a pass only reads
+#if RTXGI_DDGI_SM50_FIXED
+#define RTXGI_DDGI_TEX_RO Texture2DArray<float4>
+#else
+#define RTXGI_DDGI_TEX_RO RWTexture2DArray<float4>
+#endif
+
 #include "../../Common.hlsl"
 #include "../../Platform.hlsl"
 #include "../../../include/rtxgi/Defines.h"

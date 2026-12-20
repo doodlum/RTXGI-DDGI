@@ -13,6 +13,7 @@
 #include "../DDGIVolume.h"
 
 #include <d3d12.h>
+#include "rtxgi/D3D12Compat.h"
 
 namespace rtxgi
 {
@@ -437,14 +438,16 @@ namespace rtxgi
          * If a volume has the reset flag set, all probe relocation offsets are set to zero before relocation occurs.
          * Volume resources are expected to be in the D3D12_RESOURCE_STATE_UNORDERED_ACCESS state.
          */
-        RTXGI_API ERTXGIStatus RelocateDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes);
+        // (resetOnly: only the reset pass, for the volumes that need one. For an application that starts its probes again
+        // and wants the reset before the next rays are traced.)
+        RTXGI_API ERTXGIStatus RelocateDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes, bool resetOnly = false);
 
         /**
          * Classifies one or more volume's probes as active or inactive based on the hit distance data in the ray data texture.
          * If a volume has the reset flag set, all probes are set to active before classification occurs.
          * Volume resources are expected to be in the D3D12_RESOURCE_STATE_UNORDERED_ACCESS state.
          */
-        RTXGI_API ERTXGIStatus ClassifyDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes);
+        RTXGI_API ERTXGIStatus ClassifyDDGIVolumeProbes(ID3D12GraphicsCommandList* cmdList, UINT numVolumes, DDGIVolume** volumes, bool resetOnly = false);
 
         /**
          * Calculates average variability for all probes in each provided volume

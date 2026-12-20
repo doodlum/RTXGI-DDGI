@@ -45,6 +45,15 @@ namespace Scenes
     {
         std::string name = "";
         int meshIndex = -1;
+        bool dynamic = false;    // moves: its transform changes at run time (Scenes::Animate)
+        float motionCenter[3] = {};
+        float motionTravel[3] = {};
+        float motionPeriod = 0.f; // frames
+        float motionRest = 0.f;   // frames at rest after each stretch of moving (0: never rests)
+        // Run time state, as a game's would be (Scenes::Animate, Scenes::Stream):
+        bool present = true;      // loaded: traced. A streamed out instance is not.
+        bool moving = false;      // its transform is changing: traced as an instance. One at rest is merged with its neighbours.
+        uint32_t version = 0;     // counts its changes of transform or state while not moving
         rtxgi::AABB boundingBox; // instance transformed
         float transform[3][4] =
         {
@@ -102,6 +111,8 @@ namespace Scenes
     {
         std::string name = "";
         uint32_t activeCamera = 0;
+        uint32_t numOriginalInstances = 0; // the scene file's own; tile copies and scattered objects follow
+        uint32_t staticEpoch = 0; // counts the changes to the set of instances at rest (who is in it, and where)
         uint32_t numMeshPrimitives = 0;
         uint32_t numTriangles = 0;
         uint32_t hasDirectionalLight = 0;
@@ -128,6 +139,8 @@ namespace Scenes
     bool Initialize(const Configs::Config& config, Scene& scene, std::ofstream& log);
     void Traverse(size_t nodeIndex, DirectX::XMMATRIX transform, Scene& scene);
     void UpdateCamera(Camera& camera);
+    bool Animate(Scene& scene, uint32_t frame); // moves the dynamic instances; true when any moved
+    void Stream(Scene& scene, const float camera[3], float radius, size_t originals); // instances past the radius are streamed out
     void Cleanup(Scene& scene);
 
 }

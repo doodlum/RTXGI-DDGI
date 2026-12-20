@@ -192,14 +192,14 @@ namespace Graphics
                 d3d.cmdList[d3d.frameIndex]->SetGraphicsRoot32BitConstants(0, PostProcessConsts::GetNum32BitValues(), consts.post.GetData(), offset);
 
                 // Set the render target
-                D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = d3dResources.rtvDescHeap->GetCPUDescriptorHandleForHeapStart();
+                D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtxgi::HeapStartCPU(d3dResources.rtvDescHeap);
                 rtvHandle.ptr += (d3dResources.rtvDescHeapEntrySize * d3d.frameIndex);
                 d3d.cmdList[d3d.frameIndex]->OMSetRenderTargets(1, &rtvHandle, false, nullptr);
 
                 // Set the root parameter descriptor tables
             #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_RESOURCE_ARRAYS
-                d3d.cmdList[d3d.frameIndex]->SetGraphicsRootDescriptorTable(2, d3dResources.samplerDescHeap->GetGPUDescriptorHandleForHeapStart());
-                d3d.cmdList[d3d.frameIndex]->SetGraphicsRootDescriptorTable(3, d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart());
+                d3d.cmdList[d3d.frameIndex]->SetGraphicsRootDescriptorTable(2, rtxgi::HeapStartGPU(d3dResources.samplerDescHeap));
+                d3d.cmdList[d3d.frameIndex]->SetGraphicsRootDescriptorTable(3, rtxgi::HeapStartGPU(d3dResources.srvDescHeap));
             #endif
 
                 // Set raster state

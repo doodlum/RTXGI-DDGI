@@ -13,6 +13,18 @@
 #include "include/Lighting.hlsl"
 #include "include/RayTracing.hlsl"
 
+#if GBUFFER_RASTER && !defined(RTXGI_SOFTWARE_RT)
+// Rasterized primary visibility (GBuffer_D3D12.cpp): GBufferD holds each pixel's triangle slot + 1 in the
+// software ray tracer's triangle buffer, at ByteAddrBuffer[nodesIndex + 1]. A triangle is three float4:
+// (v2 - v0, .), (v1 - v0, .), (v0, .).
+struct GBufferRasterConstants
+{
+    uint3 dims;
+    uint  nodesIndex;
+};
+ConstantBuffer<GBufferRasterConstants> GBufferRasterConst : register(b0, space2);
+#endif
+
 // ---[ Ray Generation Shader ]---
 
 [shader("raygeneration")]
@@ -51,6 +63,46 @@ void RayGen()
     PackedPayload packedPayload = (PackedPayload)0;
     packedPayload.hitT = (float)LaunchIndex.x;
     packedPayload.worldPosition = float3((float)LaunchIndex.y, (float2)LaunchDimensions);
+#if SW_VISBUFFER
+    // Software ray tracing: the primary hit comes from the rasterized visibility pass
+    SWVisibilityTrace(ray, packedPayload);
+#elif GBUFFER_RASTER
+    // Hardware ray tracing: the rasterized triangle gives the hit distance, and a short ray around it finds the
+    // hit for the closest and any hit shaders, without walking the rest of the scene
+    const float4 visibility = GetRWTex2D(GBUFFERD_INDEX)[LaunchIndex];
+    const uint visID = (uint)visibility.x;
+    if (visID == 0)
+    {
+        packedPayload.hitT = -1.f;
+    }
+    else if (visibility.y > 0.5f)
+    {
+        // A moving instance: not in the static triangle buffer, so the full ray (the TLAS has its transform)
+        TraceRay(SceneTLAS, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xFF, 0, 0, 0, ray, packedPayload);
+    }
+    else
+    {
+        ByteAddressBuffer tris = ByteAddrBuffer[GBufferRasterConst.nodesIndex + 1];
+        const uint address = (visID - 1) * 48;
+        const float3 e2 = asfloat(tris.Load3(address)), e1 = asfloat(tris.Load3(address + 16)), v0 = asfloat(tris.Load3(address + 32));
+        const float3 n = cross(e1, e2);
+        const float d = dot(v0 - ray.Origin, n) / dot(ray.Direction, n);
+        if (d > 0.f && d < 1e20f)
+        {
+            ray.TMin = max(d * 0.99f - 0.01f, 0.f);
+            ray.TMax = d * 1.01f + 0.01f;
+        }
+        TraceRay(
+            SceneTLAS,
+            RAY_FLAG_CULL_BACK_FACING_TRIANGLES,
+            0xFF,
+            0,
+            0,
+            0,
+            ray,
+            packedPayload);
+    }
+#else
     TraceRay(
         SceneTLAS,
         RAY_FLAG_CULL_BACK_FACING_TRIANGLES,
@@ -60,6 +112,7 @@ void RayGen()
         0,
         ray,
         packedPayload);
+#endif
 
     // Ray Miss, early out.
     if (packedPayload.hitT < 0.f)
@@ -90,5 +143,6 @@ void RayGen()
     GBufferA[LaunchIndex] = float4(payload.albedo, COMPOSITE_FLAG_LIGHT_PIXEL);
     GBufferB[LaunchIndex] = float4(payload.worldPosition, payload.hitT);
     GBufferC[LaunchIndex] = float4(payload.normal, 1.f);
-    GBufferD[LaunchIndex] = float4(diffuse, 1.f);
+    // The surface's own emitted light, with its direct lighting (Composite adds the indirect)
+    GBufferD[LaunchIndex] = float4(diffuse + payload.emissive, 1.f);
 }

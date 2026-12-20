@@ -58,6 +58,16 @@ float DDGIGetVolumeBlendWeight(float3 worldPosition, DDGIVolumeDescGPU volume)
     return volumeBlendWeight;
 }
 
+// The fetches of DDGIGetVolumeIrradiance, as macros an application can define before this file. Where textures
+// cannot be chosen at run time (Shader Model 5.0), one that picks among textures at fixed registers lets one copy
+// of the function serve several volumes: define all three, FETCH_PROBE_DATA(resources, texel coordinates) as well.
+#ifndef RTXGI_DDGI_FETCH_PROBE_IRRADIANCE
+#define RTXGI_DDGI_FETCH_PROBE_IRRADIANCE(resources, uv) resources.probeIrradiance.SampleLevel(resources.bilinearSampler, uv, 0)
+#endif
+#ifndef RTXGI_DDGI_FETCH_PROBE_DISTANCE
+#define RTXGI_DDGI_FETCH_PROBE_DISTANCE(resources, uv) resources.probeDistance.SampleLevel(resources.bilinearSampler, uv, 0)
+#endif
+
 /**
  * Computes irradiance for the given world-position using the given volume, surface bias, 
  * sampling direction, and volume resources.
@@ -101,11 +111,19 @@ float3 DDGIGetVolumeIrradiance(
         int adjacentProbeIndex = DDGIGetScrollingProbeIndex(adjacentProbeCoords, volume);
 
         // Early Out: don't allow inactive probes to contribute to irradiance
+    #ifdef RTXGI_DDGI_FETCH_PROBE_DATA
+        // (the application's fetch: see RTXGI_DDGI_FETCH_PROBE_IRRADIANCE below)
+        const float4 probeDataTexel = RTXGI_DDGI_FETCH_PROBE_DATA(resources, DDGIGetProbeTexelCoords(adjacentProbeIndex, volume));
+        if (volume.probeClassificationEnabled && int(probeDataTexel.w) == RTXGI_DDGI_PROBE_STATE_INACTIVE) continue;
+        float3 adjacentProbeWorldPosition = DDGIGetProbeWorldPosition(adjacentProbeCoords, volume);
+        if (volume.probeRelocationEnabled) adjacentProbeWorldPosition += probeDataTexel.xyz * volume.probeSpacing;
+    #else
         int probeState = DDGILoadProbeState(adjacentProbeIndex, resources.probeData, volume);
         if (probeState == RTXGI_DDGI_PROBE_STATE_INACTIVE) continue;
 
         // Get the adjacent probe's world position
         float3 adjacentProbeWorldPosition = DDGIGetProbeWorldPosition(adjacentProbeCoords, volume, resources.probeData);
+    #endif
 
         // Compute the distance and direction from the (biased and non-biased) shading point and the adjacent probe
         float3 worldPosToAdjProbe = normalize(adjacentProbeWorldPosition - worldPosition);
@@ -135,7 +153,7 @@ float3 DDGIGetVolumeIrradiance(
         float3 probeTextureUV = DDGIGetProbeUV(adjacentProbeIndex, octantCoords, volume.probeNumDistanceInteriorTexels, volume);
 
         // Sample the probe's distance texture to get the mean distance to nearby surfaces
-        float2 filteredDistance = 2.f * resources.probeDistance.SampleLevel(resources.bilinearSampler, probeTextureUV, 0).rg;
+        float2 filteredDistance = 2.f * RTXGI_DDGI_FETCH_PROBE_DISTANCE(resources, probeTextureUV).rg;
 
         // Find the variance of the mean distance
         float variance = abs((filteredDistance.x * filteredDistance.x) - filteredDistance.y);
@@ -177,7 +195,7 @@ float3 DDGIGetVolumeIrradiance(
         probeTextureUV = DDGIGetProbeUV(adjacentProbeIndex, octantCoords, volume.probeNumIrradianceInteriorTexels, volume);
 
         // Sample the probe's irradiance
-        float3 probeIrradiance = resources.probeIrradiance.SampleLevel(resources.bilinearSampler, probeTextureUV, 0).rgb;
+        float3 probeIrradiance = RTXGI_DDGI_FETCH_PROBE_IRRADIANCE(resources, probeTextureUV).rgb;
 
         // Decode the tone curve, but leave a gamma = 2 curve to approximate sRGB blending
         float3 exponent = volume.probeIrradianceEncodingGamma * 0.5f;
@@ -201,6 +219,47 @@ float3 DDGIGetVolumeIrradiance(
     }
 
     return irradiance;
+}
+
+/**
+ * The trilinear weight of one of the 8 probes around a position, or 0 if the probe is inactive.
+ * (DDGIGetVolumeActiveWeight's term. Not a loop over the 8: one compiler tried, vkd3d-compiler 1.17, fails on a
+ * loop here.)
+ */
+float DDGIGetProbeActiveWeight(int3 baseProbeCoords, int3 adjacentProbeOffset, float3 alpha, DDGIVolumeDescGPU volume, DDGIVolumeResources resources)
+{
+    int3 adjacentProbeCoords = clamp(baseProbeCoords + adjacentProbeOffset, int3(0, 0, 0), volume.probeCounts - int3(1, 1, 1));
+    int  adjacentProbeIndex = DDGIGetScrollingProbeIndex(adjacentProbeCoords, volume);
+#ifdef RTXGI_DDGI_FETCH_PROBE_DATA
+    const float4 probeDataTexel = RTXGI_DDGI_FETCH_PROBE_DATA(resources, DDGIGetProbeTexelCoords(adjacentProbeIndex, volume));
+    int  probeState = int(probeDataTexel.w);
+#else
+    int  probeState = DDGILoadProbeState(adjacentProbeIndex, resources.probeData, volume);
+#endif
+    float3 trilinear = lerp(1.f - alpha, alpha, float3(adjacentProbeOffset));
+    return (probeState != RTXGI_DDGI_PROBE_STATE_INACTIVE) ? (trilinear.x * trilinear.y * trilinear.z) : 0.f;
+}
+
+/**
+ * The share (0 to 1) of the trilinear weight at the given world position that falls on probes that are not
+ * inactive. DDGIGetVolumeIrradiance leaves inactive probes out; where every probe around a position is inactive
+ * it returns black, which says nothing about the light there. A caller that samples a point in open space (not
+ * on a surface) scales by this and takes the rest from elsewhere.
+ */
+float DDGIGetVolumeActiveWeight(float3 worldPosition, DDGIVolumeDescGPU volume, DDGIVolumeResources resources)
+{
+    int3   baseProbeCoords = DDGIGetBaseProbeGridCoords(worldPosition, volume);
+    float3 baseProbeWorldPosition = DDGIGetProbeWorldPosition(baseProbeCoords, volume);
+    float3 gridSpaceDistance = (worldPosition - baseProbeWorldPosition);
+    if(!IsVolumeMovementScrolling(volume)) gridSpaceDistance = RTXGIQuaternionRotate(gridSpaceDistance, RTXGIQuaternionConjugate(volume.rotation));
+    float3 alpha = clamp((gridSpaceDistance / volume.probeSpacing), float3(0.f, 0.f, 0.f), float3(1.f, 1.f, 1.f));
+
+    float activeWeight =
+        DDGIGetProbeActiveWeight(baseProbeCoords, int3(0, 0, 0), alpha, volume, resources) + DDGIGetProbeActiveWeight(baseProbeCoords, int3(1, 0, 0), alpha, volume, resources) +
+        DDGIGetProbeActiveWeight(baseProbeCoords, int3(0, 1, 0), alpha, volume, resources) + DDGIGetProbeActiveWeight(baseProbeCoords, int3(1, 1, 0), alpha, volume, resources) +
+        DDGIGetProbeActiveWeight(baseProbeCoords, int3(0, 0, 1), alpha, volume, resources) + DDGIGetProbeActiveWeight(baseProbeCoords, int3(1, 0, 1), alpha, volume, resources) +
+        DDGIGetProbeActiveWeight(baseProbeCoords, int3(0, 1, 1), alpha, volume, resources) + DDGIGetProbeActiveWeight(baseProbeCoords, int3(1, 1, 1), alpha, volume, resources);
+    return volume.probeClassificationEnabled ? saturate(activeWeight) : 1.f;
 }
 
 #endif // RTXGI_DDGI_IRRADIANCE_HLSL

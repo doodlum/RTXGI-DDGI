@@ -71,6 +71,7 @@ float3 DDGIGetProbeWorldPosition(int3 probeCoords, DDGIVolumeDescGPU volume, Tex
     return probeWorldPosition;
 }
 
+#if !RTXGI_DDGI_SM50_FIXED // (a load from a typed UAV of a format Direct3D 11.0 cannot load: not compiled where it must not be used)
 /**
  * Computes the world-space position of a probe from the probe's 3D grid-space coordinates.
  * When probe relocation is enabled, offsets are loaded from the probe data
@@ -96,5 +97,6 @@ float3 DDGIGetProbeWorldPosition(int3 probeCoords, DDGIVolumeDescGPU volume, RWT
 
     return probeWorldPosition;
 }
+#endif
 
 #endif // RTXGI_DDGI_PROBE_COMMON_HLSL

@@ -73,6 +73,18 @@
         RWTexture2DArray<float4> RWTex2DArray[] RWTEX2DARRAY_REG_DECL;
 
     #endif
+#elif RTXGI_DDGI_SM50_FIXED
+
+    // Shader Model 5.0: fixed registers. ProbeDataRead is a copy of ProbeData made before the pass.
+    StructuredBuffer<DDGIVolumeDescGPUPacked> DDGIVolumes : register(t0);
+    Texture2DArray<float4> RayData : register(t1);
+    Texture2DArray<float4> ProbeDataRead : register(t2);
+    #if RTXGI_DDGI_SM50_SCHEDULE
+    // The per-probe schedule (DDGIVolumeResourceIndices::probeScheduleUAVIndex's texture)
+    Texture2DArray<uint4> ProbeSchedule : register(t4); // (a UINT format: its mode and generation are integers)
+    #endif
+    RWTexture2DArray<float4> ProbeData : register(u0);
+
 #else
 
     // DDGIVolume constants structured buffer
@@ -88,6 +100,20 @@
     RWTexture2DArray<float4> ProbeData PROBE_DATA_REG_DECL;
 
 #endif // RTXGI_DDGI_BINDLESS_RESOURCES
+
+#if !RTXGI_DDGI_SM50_FIXED
+// What the pass reads of the probe data: the texture it writes (a typed UAV load)
+#define ProbeDataRead ProbeData
+#endif
+
+// Whole texel stores under RTXGI_DDGI_SM50: the part not written is read back
+#if RTXGI_DDGI_SM50
+#define DDGI_STORE_PROBE_OFFSET(coords, value) ProbeData[coords] = float4(value, ProbeDataRead[coords].w)
+#define DDGI_STORE_PROBE_STATE(coords, value) ProbeData[coords] = float4(ProbeDataRead[coords].xyz, value)
+#else
+#define DDGI_STORE_PROBE_OFFSET(coords, value) ProbeData[coords].xyz = value
+#define DDGI_STORE_PROBE_STATE(coords, value) ProbeData[coords].w = value
+#endif
 
 [numthreads(32, 1, 1)]
 void DDGIProbeRelocationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
@@ -131,11 +157,42 @@ void DDGIProbeRelocationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
     #endif
 #endif
 
+    // A probe a scroll brings in starts over: the offset (and state) it holds are those of the probe that left, at the
+    // volume's other side (blending clears its irradiance and distance the same way)
+    if (IsVolumeMovementScrolling(volume))
+    {
+        int3 scrolledCoords = DDGIGetProbeCoords(probeIndex, volume);
+        if (DDGIClearScrolledPlane(scrolledCoords, 0, volume) || DDGIClearScrolledPlane(scrolledCoords, 1, volume) || DDGIClearScrolledPlane(scrolledCoords, 2, volume))
+        {
+            DDGI_STORE_PROBE_OFFSET(DDGIGetProbeTexelCoords(probeIndex, volume), float3(0.f, 0.f, 0.f));
+            return;
+        }
+    }
+
+    // Per-probe scheduling: only a probe whose rays were traced this frame has new distances to work from
+#if RTXGI_DDGI_BINDLESS_RESOURCES
+    if (resourceIndices.probeScheduleUAVIndex != 0xFFFFFFFF)
+    {
+    #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_DESCRIPTOR_HEAP
+        RWTexture2DArray<float4> ProbeSchedule = ResourceDescriptorHeap[resourceIndices.probeScheduleUAVIndex];
+    #else
+        RWTexture2DArray<float4> ProbeSchedule = RWTex2DArray[resourceIndices.probeScheduleUAVIndex];
+    #endif
+        uint schedule = asuint(ProbeSchedule[DDGIGetProbeTexelCoords(probeIndex, volume)].x);
+        if (schedule != RTXGI_DDGI_PROBE_SCHEDULE_TRACE && schedule != RTXGI_DDGI_PROBE_SCHEDULE_NEW) return;
+    }
+#elif RTXGI_DDGI_SM50_FIXED && RTXGI_DDGI_SM50_SCHEDULE
+    {
+        uint schedule = ProbeSchedule[DDGIGetProbeTexelCoords(probeIndex, volume)].x;
+        if (schedule != RTXGI_DDGI_PROBE_SCHEDULE_TRACE && schedule != RTXGI_DDGI_PROBE_SCHEDULE_NEW) return;
+    }
+#endif
+
     // Get the probe's texel coordinates in the Probe Data texture array
     uint3 outputCoords = DDGIGetProbeTexelCoords(probeIndex, volume);
 
     // Read the current world position offset
-    float3 offset = DDGILoadProbeDataOffset(ProbeData, outputCoords, volume);
+    float3 offset = DDGILoadProbeDataOffset(ProbeDataRead, outputCoords, volume);
 
     // Initialize variables
     int   closestBackfaceIndex = -1;
@@ -230,7 +287,11 @@ void DDGIProbeRelocationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
     }
 
     // Write the probe offsets
+#if RTXGI_DDGI_SM50
+    DDGIStoreProbeDataOffset(ProbeData, outputCoords, offset, volume, ProbeDataRead[outputCoords].w);
+#else
     DDGIStoreProbeDataOffset(ProbeData, outputCoords, offset, volume);
+#endif
 }
 
 [numthreads(32, 1, 1)]
@@ -271,5 +332,5 @@ void DDGIProbeRelocationResetCS(uint3 DispatchThreadID : SV_DispatchThreadID)
     uint3 outputCoords = DDGIGetProbeTexelCoords(DispatchThreadID.x, volume);
 
     // Write the probe offset
-    ProbeData[outputCoords].xyz = float3(0.f, 0.f, 0.f);
+    DDGI_STORE_PROBE_OFFSET(outputCoords, float3(0.f, 0.f, 0.f));
 }

@@ -72,9 +72,10 @@ void CHS_LOD0(inout PackedPayload packedPayload, BuiltInTriangleIntersectionAttr
     }
 
     // Emissive
+    payload.emissive = material.emissiveColor;
     if (material.emissiveTexIdx > -1)
     {
-        payload.albedo += GetTex2D(material.emissiveTexIdx).SampleLevel(GetBilinearWrapSampler(), v.uv0, 0).rgb;
+        payload.emissive *= GetTex2D(material.emissiveTexIdx).SampleLevel(GetBilinearWrapSampler(), v.uv0, 0).rgb;
     }
 
     // Pack the payload
@@ -151,9 +152,10 @@ void CHS_PRIMARY(inout PackedPayload packedPayload, BuiltInTriangleIntersectionA
     }
 
     // Emissive
+    payload.emissive = material.emissiveColor;
     if (material.emissiveTexIdx > -1)
     {
-        payload.albedo += GetTex2D(material.emissiveTexIdx).SampleGrad(GetAnisoWrapSampler(), v.uv0, dUVdx, dUVdy).rgb;
+        payload.emissive *= GetTex2D(material.emissiveTexIdx).SampleGrad(GetAnisoWrapSampler(), v.uv0, dUVdx, dUVdy).rgb;
     }
 
     // Pack the payload
@@ -219,6 +221,15 @@ void CHS_GI(inout PackedPayload packedPayload, BuiltInTriangleIntersectionAttrib
         payload.shadingNormal = GetTex2D(material.normalTexIdx).SampleLevel(GetBilinearWrapSampler(), v.uv0, numLevels / 2.f).xyz;
         payload.shadingNormal = (payload.shadingNormal * 2.f) - 1.f;    // Transform to [-1, 1]
         payload.shadingNormal = mul(payload.shadingNormal, TBN);        // Transform tangent-space normal to world-space
+    }
+
+    // Emissive: at the albedo's mip
+    payload.emissive = material.emissiveColor;
+    if (material.emissiveTexIdx > -1)
+    {
+        uint width, height, numLevels;
+        GetTex2D(material.emissiveTexIdx).GetDimensions(0, width, height, numLevels);
+        payload.emissive *= GetTex2D(material.emissiveTexIdx).SampleLevel(GetBilinearWrapSampler(), v.uv0, numLevels / 2.f).rgb;
     }
 
     // Pack the payload

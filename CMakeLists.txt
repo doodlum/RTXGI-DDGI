@@ -19,6 +19,9 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "bin")
 
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+# MinGW cross-build settings (cmake/mingw-w64-x86_64.cmake)
+include(cmake/mingw.cmake)
+
 # Helper to download and unzip a package from a URL
 # Uses a zero-length file to identify the version of the package
 function(CheckAndDownloadPackage NAME VERSION LOCAL_PATH URL)
@@ -56,6 +59,11 @@ endif()
 
 # SDK
 add_subdirectory(rtxgi-sdk)
+
+# AMD FidelityFX Brixelizer (cmake/ffx), a sparse distance-field tracer for the Test Harness's software ray tracing
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/thirdparty/FidelityFX-SDK/sdk")
+    add_subdirectory(cmake/ffx)
+endif()
 
 # Samples
 option(RTXGI_BUILD_SAMPLES "Include the RTXGI sample application(s)" ON)

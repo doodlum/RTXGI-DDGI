@@ -12,6 +12,7 @@
 
 #include "Graphics.h"
 #include <rtxgi/ddgi/gfx/DDGIVolume_D3D12.h>
+#include <deque>
 
 namespace Graphics
 {
@@ -34,6 +35,20 @@ namespace Graphics
 
                 // Pipeline State Objects
                 ID3D12StateObject*           rtpso = nullptr;
+                Shaders::ShaderProgram       swCS;            // software ray tracing
+                ID3D12PipelineState*         swPSO = nullptr;
+                Shaders::ShaderProgram       swClusterFlatCS;           // probe rays on the cluster LOD cut's one BVH
+                ID3D12PipelineState*         swClusterFlatPSO = nullptr;
+                Shaders::ShaderProgram       swProxyCS;       // software probe trace against the simplified proxy
+                ID3D12PipelineState*         swProxyPSO = nullptr;
+                Shaders::ShaderProgram       proxyBakeCS;     // the proxy's vertex albedo bake (ProxyBakeRGS.hlsl)
+                ID3D12PipelineState*         proxyBakePSO = nullptr;
+                Shaders::ShaderProgram       clusterBakeCS;   // cluster LOD's triangle attribute bake (ClusterBakeRGS.hlsl)
+                ID3D12PipelineState*         clusterBakePSO = nullptr;
+                Shaders::ShaderProgram       proxyWeldCS[3];  // its shared points: cleared, summed, written (ProxyWeldClear, ProxyWeld, ProxyWeldApply)
+                ID3D12PipelineState*         proxyWeldPSO[3] = {};
+                std::ofstream*               log = nullptr;
+                DirectX::XMFLOAT3            brixCenter = { 0.f, 0.f, 0.f }; // the camera (the cascades' centre)
                 ID3D12StateObjectProperties* rtpsoInfo = nullptr;
                 ID3D12PipelineState*         indirectPSO = nullptr;
 
@@ -51,6 +66,7 @@ namespace Graphics
                 std::vector<rtxgi::DDGIVolumeDesc> volumeDescs;
                 std::vector<rtxgi::DDGIVolumeBase*> volumes;
                 std::vector<rtxgi::d3d12::DDGIVolume*> selectedVolumes;
+                bool cascades = false;   // the volumes are camera-centred cascades, finest first (Configs::DDGI)
 
                 ID3D12DescriptorHeap*        rtvDescriptorHeap = nullptr;
 
@@ -64,6 +80,37 @@ namespace Graphics
 
                 // Variability Tracking
                 std::vector<uint32_t>        numVolumeVariabilitySamples;
+
+                // Assassin's Creed style probe updates (Configs::DDGI::acProbeUpdates): a volume's schedule, its
+                // hit cache, and what the CPU keeps to choose the probes (indexed as the volumes)
+                struct ProbeSchedule
+                {
+                    ID3D12Resource*          schedule = nullptr;   // a texel a probe: x mode (RTXGI_DDGI_PROBE_SCHEDULE_*), y rotation generation
+                    ID3D12Resource*          hitCache[2] = {};     // the traced rays' hits (ProbeTraceRGS.hlsl)
+                    ID3D12Resource*          upload = nullptr;     // the schedule's texels, a slot per frame in flight
+                    UINT8*                   uploadPtr = nullptr;
+                    UINT64                   uploadSlotBytes = 0;
+                    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints; // a slice each, in a slot
+                    UINT                     width = 0, height = 0, slices = 0;
+                    UINT                     scheduleIndex = 0, hitCacheIndex = 0; // in the bindless texture array range
+                    std::vector<uint32_t>    generation;           // a probe's traces so far: its rays' rotation
+                    std::vector<uint8_t>     cached;               // its hits are cached (a lighting only update can use them)
+                    std::vector<uint8_t>     pending;              // its traces left as a new probe (it waits in the queue)
+                    std::vector<uint8_t>     mode;                 // this frame's
+                    std::vector<float>       history;              // this frame's history weight for a new probe (-1: by its frames)
+                    std::vector<uint64_t>    lastUpdate;           // the frame it was last traced or lit (its hysteresis follows)
+                    rtxgi::float3            startOrigin = {};     // the volume's (effective) origin when the schedule started
+                    rtxgi::int3              gridBase = {};        // grid coordinate 0's place, in cells from there, as last seen
+                    bool                     started = false;
+                    std::deque<uint32_t>     queue;
+                    bool                     copy = false;         // this frame's schedule waits to be copied
+                };
+                std::vector<ProbeSchedule>   probeSchedules;
+                uint64_t                     acTraceCursor = 0;
+                uint64_t                     acRelightCursor = 0;
+                UINT                         acCounts[3] = {};     // this frame's new, traced and relit probes
+                uint64_t                     acNewWindow = 0;      // new probe traces since the log last took it
+                UINT                         worldChanges = 0;     // teleports and changes of world so far (the probes were started again)
 
                 // Performance Stats
                 Instrumentation::Stat*       cpuStat = nullptr;

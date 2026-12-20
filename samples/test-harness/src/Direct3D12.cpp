@@ -8,6 +8,8 @@
 * license agreement from NVIDIA CORPORATION is strictly prohibited.
 */
 
+#include <chrono>
+#include <algorithm>
 #include "Graphics.h"
 #include "UI.h"
 #include "ImageCapture.h"
@@ -35,6 +37,7 @@ namespace Graphics
             if (hr != S_OK)
             {
                 std::string msg = "D3D call failed in:\n" + fileName + " at line " + std::to_string(lineNumber);
+                fprintf(stderr, "%s\n", msg.c_str()); // also in the console, for unattended runs
                 Graphics::UI::MessageBox(msg);
                 return false;
             }
@@ -83,7 +86,7 @@ namespace Graphics
                     continue;   // Don't select the Basic Render Driver adapter
                 }
 
-                if (SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, _uuidof(ID3D12Device6), (void**)&d3d.device)))
+                if (SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device6), (void**)&d3d.device)))
                 {
                     // Check if the device supports ray tracing
                     D3D12_FEATURE_DATA_D3D12_OPTIONS5 features5 = {};
@@ -329,7 +332,7 @@ namespace Graphics
             resources.rtvDescHeap->SetName(L"RTV Descriptor Heap");
         #endif
 
-            resources.rtvDescHeapStart = resources.rtvDescHeap->GetCPUDescriptorHandleForHeapStart();
+            resources.rtvDescHeapStart = rtxgi::HeapStartCPU(resources.rtvDescHeap);
             resources.rtvDescHeapEntrySize = d3d.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
             // Describe the sampler heap
@@ -347,12 +350,14 @@ namespace Graphics
             resources.samplerDescHeap->SetName(L"Sampler Descriptor Heap");
         #endif
 
-            resources.samplerDescHeapStart = resources.samplerDescHeap->GetCPUDescriptorHandleForHeapStart();
+            resources.samplerDescHeapStart = rtxgi::HeapStartCPU(resources.samplerDescHeap);
             resources.samplerDescHeapEntrySize = d3d.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 
             // See Graphics.h::DescriptorHeapOffsets for the descriptor heap layout
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-            heapDesc.NumDescriptors = DescriptorHeapOffsets::SRV_INDICES + (2 * scene.numMeshPrimitives);
+            // + software ray tracing nodes and triangles, 19 unused slots (the layout keeps its numbers), then SW_PROXY_SLOTS
+            heapDesc.NumDescriptors = DescriptorHeapOffsets::SRV_INDICES + (2 * scene.numMeshPrimitives) + 2 + 19 + SW_PROXY_SLOTS + SW_FIXED_SLOTS; // the ray tracing proxy's BVH sets and levels, instances, clusters
+            resources.swFixedSlot = heapDesc.NumDescriptors - SW_FIXED_SLOTS;
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 
@@ -362,7 +367,7 @@ namespace Graphics
             resources.srvDescHeap->SetName(L"Descriptor Heap");
         #endif
 
-            resources.srvDescHeapStart = resources.srvDescHeap->GetCPUDescriptorHandleForHeapStart();
+            resources.srvDescHeapStart = rtxgi::HeapStartCPU(resources.srvDescHeap);
             resources.srvDescHeapEntrySize = d3d.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
             return true;
@@ -1015,6 +1020,17 @@ namespace Graphics
                 ranges.push_back(range);
             }
 
+            // Software ray tracing's fixed SRVs (t0.., space5): second views of its buffers, for the Direct3D 11 style path
+            {
+                D3D12_DESCRIPTOR_RANGE range = {};
+                range.BaseShaderRegister = 0;
+                range.NumDescriptors = SW_FIXED_SLOTS;
+                range.RegisterSpace = 5;
+                range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                range.OffsetInDescriptorsFromTableStart = resources.swFixedSlot;
+                ranges.push_back(range);
+            }
+
             // Bindless SRVs, ByteAddressBuffers (t7, space3)
             {
                 D3D12_DESCRIPTOR_RANGE range = {};
@@ -1025,6 +1041,7 @@ namespace Graphics
                 range.OffsetInDescriptorsFromTableStart = DescriptorHeapOffsets::SRV_BYTEADDRESS_START;
                 ranges.push_back(range);
             }
+
         #endif
 
             // Root Parameter 0: Global Root Constants (b0, space0)
@@ -1049,9 +1066,10 @@ namespace Graphics
 
         #if RTXGI_BINDLESS_TYPE == RTXGI_BINDLESS_TYPE_RESOURCE_ARRAYS
             // Root Parameter 2: Sampler Descriptor Table
+            // Bindless Samplers (s0, space0). Declared outside the block below: the root parameter keeps
+            // a pointer to it until the root signature is serialized.
+            D3D12_DESCRIPTOR_RANGE range = {};
             {
-                // Bindless Samplers (s0, space0)
-                D3D12_DESCRIPTOR_RANGE range;
                 range.BaseShaderRegister = 0;
                 range.NumDescriptors = UINT_MAX;
                 range.RegisterSpace = 0;
@@ -1077,6 +1095,29 @@ namespace Graphics
                 rootParameters.push_back(param);
             }
         #endif
+
+            // Software ray tracing root constants (b0, space2): DispatchRaysDimensions() and the BVH buffer index.
+            // With the root UAV below this fills the root signature's 64 DWORDs (48 + 8 + 2 tables + 4 + 2).
+            {
+                D3D12_ROOT_PARAMETER param = {};
+                param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                param.Constants.ShaderRegister = 0;
+                param.Constants.RegisterSpace = 2;
+                param.Constants.Num32BitValues = 4;
+                resources.swRootParamIndex = static_cast<UINT>(rootParameters.size());
+                rootParameters.push_back(param);
+            }
+
+            // Software ray tracing: a root UAV RWByteAddressBuffer (u0, space3), the proxy bake's vertices (ProxyBakeRGS.hlsl)
+            {
+                D3D12_ROOT_PARAMETER param = {};
+                param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                param.Descriptor.ShaderRegister = 0;
+                param.Descriptor.RegisterSpace = 3;
+                param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                resources.swVoxelCacheParamIndex = static_cast<UINT>(rootParameters.size());
+                rootParameters.push_back(param);
+            }
 
         #if GFX_NVAPI
             // Fake UAV for NVAPI
@@ -1159,7 +1200,9 @@ namespace Graphics
             handle.ptr = resources.srvDescHeapStart.ptr + (DescriptorHeapOffsets::UAV_GBUFFERC * resources.srvDescHeapEntrySize);
             d3d.device->CreateUnorderedAccessView(resources.rt.GBufferC, nullptr, &uavDesc, handle);
 
-            // Create GBufferD (R32G32B32A32_FLOAT)
+            // Create GBufferD (R32G32B32A32_FLOAT). Also a render target: with software ray tracing the rasterized
+            // primary visibility goes in it first (see GBuffer_D3D12.cpp)
+            desc.flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             if (!CreateTexture(d3d, desc, &resources.rt.GBufferD)) return false;
         #ifdef GFX_NAME_OBJECTS
             resources.rt.GBufferD->SetName(L"GBufferD");
@@ -1204,6 +1247,7 @@ namespace Graphics
             SAFE_RELEASE(resources.materialsSTB);
             SAFE_RELEASE(resources.meshOffsetsRB);
             SAFE_RELEASE(resources.geometryDataRB);
+            CleanupSoftwareRT(resources);
             resources.cameraCBPtr = nullptr;
             resources.lightsSTBPtr = nullptr;
             resources.materialsSTBPtr = nullptr;
@@ -1575,7 +1619,8 @@ namespace Graphics
         {
             // Create the TLAS instance upload buffer resource
             UINT size = ALIGN(D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT, static_cast<UINT>(instances.size()) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
-            BufferDesc desc = { size, 0, EHeapType::UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE };
+            // A slice per frame in flight: dynamic instances rewrite theirs every frame (UpdateSceneTLAS)
+            BufferDesc desc = { size * MAX_FRAMES_IN_FLIGHT, 0, EHeapType::UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE };
             if (!CreateBuffer(d3d, desc, &resources.tlas.instancesUpload)) return false;
         #ifdef GFX_NAME_OBJECTS
             resources.tlas.instancesUpload->SetName(L"TLAS Instance Descriptors Upload Buffer");
@@ -1592,7 +1637,7 @@ namespace Graphics
             UINT8* pData = nullptr;
             D3D12_RANGE readRange = {};
             D3DCHECK(resources.tlas.instancesUpload->Map(0, &readRange, reinterpret_cast<void**>(&pData)));
-            memcpy(pData, instances.data(), desc.size);
+            memcpy(pData, instances.data(), instances.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
             resources.tlas.instancesUpload->Unmap(0, nullptr);
 
             // Schedule a copy of the upload buffer to the device buffer
@@ -1731,7 +1776,7 @@ namespace Graphics
         /**
          * Create the scene's top level acceleration structure.
          */
-        bool CreateSceneTLAS(Globals& d3d, Resources& resources, const Scenes::Scene& scene)
+        static std::vector<D3D12_RAYTRACING_INSTANCE_DESC> SceneInstanceDescs(Resources& resources, const Scenes::Scene& scene)
         {
             // Describe the scene TLAS instances
             std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
@@ -1756,6 +1801,13 @@ namespace Graphics
                 instances.push_back(desc);
             }
 
+            return instances;
+        }
+
+        bool CreateSceneTLAS(Globals& d3d, Resources& resources, const Scenes::Scene& scene)
+        {
+            const std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances = SceneInstanceDescs(resources, scene);
+
             // Create the TLAS instances buffer
             if (!CreateSceneInstancesBuffer(d3d, resources, instances)) return false;
 
@@ -1773,6 +1825,52 @@ namespace Graphics
             d3d.device->CreateShaderResourceView(nullptr, &srvDesc, handle);
 
             return true;
+        }
+
+        /**
+         * Rebuilds the scene TLAS with the instances' current transforms (dynamic instances move every frame). The
+         * software ray tracers read the same instance buffer for their instance transforms.
+         */
+        void UpdateSceneTLAS(Globals& d3d, Resources& resources, const Scenes::Scene& scene)
+        {
+            if (!resources.tlas.as || !resources.tlas.instancesUpload) return;
+            const std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances = SceneInstanceDescs(resources, scene);
+            const UINT bytes = static_cast<UINT>(instances.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+            const UINT size = ALIGN(D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT, bytes);
+            const UINT offset = d3d.frameIndex * size;
+
+            UINT8* pData = nullptr;
+            D3D12_RANGE readRange = {};
+            if (FAILED(resources.tlas.instancesUpload->Map(0, &readRange, reinterpret_cast<void**>(&pData)))) return;
+            memcpy(pData + offset, instances.data(), bytes);
+            D3D12_RANGE written = { offset, offset + bytes };
+            resources.tlas.instancesUpload->Unmap(0, &written);
+
+            ID3D12GraphicsCommandList4* cmd = d3d.cmdList[d3d.frameIndex];
+            D3D12_RESOURCE_BARRIER barriers[2] = {};
+            barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[0].Transition.pResource = resources.tlas.instances;
+            barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_GENERIC_READ;
+            barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barriers[1].UAV.pResource = resources.tlas.as;   // the last frame's traces are done with it
+            cmd->ResourceBarrier(2, barriers);
+            cmd->CopyBufferRegion(resources.tlas.instances, 0, resources.tlas.instancesUpload, offset, bytes);
+            barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+            cmd->ResourceBarrier(1, barriers);
+
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDesc = {};
+            buildDesc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            buildDesc.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            buildDesc.Inputs.InstanceDescs = resources.tlas.instances->GetGPUVirtualAddress();
+            buildDesc.Inputs.NumDescs = static_cast<UINT>(instances.size());
+            buildDesc.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            buildDesc.ScratchAccelerationStructureData = resources.tlas.scratch->GetGPUVirtualAddress();
+            buildDesc.DestAccelerationStructureData = resources.tlas.as->GetGPUVirtualAddress();
+            cmd->BuildRaytracingAccelerationStructure(&buildDesc, 0, nullptr);
+            cmd->ResourceBarrier(1, &barriers[1]);
         }
 
         /**
@@ -1857,6 +1955,9 @@ namespace Graphics
             D3D12_CPU_DESCRIPTOR_HANDLE handle;
             handle.ptr = resources.srvDescHeapStart.ptr + (DescriptorHeapOffsets::SRV_BLUE_NOISE * resources.srvDescHeapEntrySize);
             d3d.device->CreateShaderResourceView(resources.textures.back(), &srvDesc, handle);
+            // And at software ray tracing's fixed register (t4, space5)
+            handle.ptr = resources.srvDescHeapStart.ptr + ((resources.swFixedSlot + 4) * resources.srvDescHeapEntrySize);
+            d3d.device->CreateShaderResourceView(resources.textures.back(), &srvDesc, handle);
 
             return true;
         }
@@ -1897,7 +1998,7 @@ namespace Graphics
         #endif
 
             // Get the resource descriptor
-            const D3D12_RESOURCE_DESC desc = pResource->GetDesc();
+            const D3D12_RESOURCE_DESC desc = rtxgi::ResourceDesc(pResource);
 
             // Get the row count, row size in bytes, and size in bytes of the (sub)resource
             UINT numRows;
@@ -2468,6 +2569,41 @@ namespace Graphics
             d3d.width = config.app.width;
             d3d.height = config.app.height;
             d3d.vsync = config.app.vsync;
+            d3d.softwareRT = config.app.softwareRT;
+            d3d.softwareProxy = config.app.softwareProxy;
+            d3d.softwareClusters = config.app.softwareClusters;
+            d3d.clusterError = config.app.clusterError;
+            d3d.clusterInstanceLod = config.app.clusterInstanceLod;
+            d3d.instanceCullSize = config.app.instanceCullSize;
+            d3d.clusterCellSize = config.app.clusterCellSize;
+            d3d.clusterOwnSize = config.app.clusterOwnSize;
+            d3d.clusterRebuildCooldown = config.app.clusterRebuildCooldown;
+            d3d.clusterInstanceMaxClusters = config.app.clusterInstanceMaxClusters;
+            d3d.clusterJumpDistance = config.app.clusterJumpDistance;
+            d3d.dx11Compatible = config.app.dx11Compatible;
+            d3d.clusterBaked = config.app.clusterBaked || d3d.dx11Compatible;
+            d3d.clusterAlpha = d3d.clusterBaked ? config.app.clusterAlpha : 0;
+            if (d3d.dx11Compatible && d3d.clusterAlpha == 0) d3d.clusterAlpha = 1; // the texture's alpha test needs bindless textures
+            d3d.clusterArenaTris = config.app.clusterArenaTris;
+            d3d.clusterMergePrimitives = config.app.clusterMergePrimitives;
+            d3d.clusterTriangles = std::min(256u, std::max(16u, config.app.clusterTriangles));
+            d3d.proxyRebake = config.app.proxyRebake;
+            d3d.proxyError = config.app.proxyError;
+            d3d.proxyRatio = config.app.proxyRatio;
+            d3d.proxySloppy = config.app.proxySloppy;
+            d3d.rtDebugView = config.app.rtDebugView;
+            d3d.cascadeCount = static_cast<int>(config.ddgi.cascadeCount);
+            d3d.cascadeSpacing = config.ddgi.cascadeProbeSpacing;
+            d3d.cascadeCounts[0] = config.ddgi.cascadeProbeCounts.x;
+            d3d.cascadeCounts[1] = config.ddgi.cascadeProbeCounts.y;
+            d3d.cascadeCounts[2] = config.ddgi.cascadeProbeCounts.z;
+            d3d.cascadeAnchor[0] = config.ddgi.cascadeAnchor.x;
+            d3d.cascadeAnchor[1] = config.ddgi.cascadeAnchor.y;
+            d3d.cascadeAnchor[2] = config.ddgi.cascadeAnchor.z;
+            d3d.proxyAlphaDither = config.app.proxyAlphaDither;
+            d3d.proxyBlueNoise = config.app.proxyBlueNoise;
+            d3d.proxyBakeFootprint = config.app.proxyBakeFootprint;
+            d3d.proxyCull = config.app.proxyCull;
 
             // Lighting constants
             resources.constants.lights.hasDirectionalLight = scene.hasDirectionalLight;
@@ -2506,6 +2642,7 @@ namespace Graphics
             CHECK(CreateSceneBLAS(d3d, resources, scene), "create scene bottom level acceleration structures!", log);
             CHECK(CreateSceneTLAS(d3d, resources, scene), "create scene top level acceleration structure!", log);
             CHECK(CreateSceneTextures(d3d, resources, scene, log), "create scene textures!", log);
+            CHECK(CreateSoftwareRT(d3d, resources, scene, log), "create the software ray tracing BVH!", log);
 
             // Execute GPU work to finish initialization
             // Close and submit the command list
@@ -2520,7 +2657,9 @@ namespace Graphics
             SAFE_RELEASE(resources.materialsSTBUpload);
             SAFE_RELEASE(resources.meshOffsetsRBUpload);
             SAFE_RELEASE(resources.geometryDataRBUpload);
-            SAFE_RELEASE(resources.tlas.instancesUpload);
+            // (the TLAS instance upload buffer stays: UpdateSceneTLAS writes moving instances' transforms to it every frame)
+            SAFE_RELEASE(resources.swNodesUpload);
+            SAFE_RELEASE(resources.swTrisUpload);
 
             // Release scene geometry upload buffers
             UINT resourceIndex;
@@ -2575,6 +2714,22 @@ namespace Graphics
         {
             // Update application constants
             resources.constants.app.frameNumber = d3d.frameNumber;
+
+            // Dynamic instances: move them, then rebuild the TLAS with their transforms
+            if (Scenes::Animate(scene, d3d.frameNumber)) UpdateSceneTLAS(d3d, resources, scene);
+            {
+                const auto& eye = scene.GetActiveCamera().data.position;
+                const float camera[3] = { eye.x, eye.y, eye.z };
+                Scenes::Stream(scene, camera, config.scene.streamRadius, scene.numOriginalInstances);
+            }
+            {
+                // The frame thread's whole share of the software ray tracing scene, timed (the log's window)
+                const auto start = std::chrono::high_resolution_clock::now();
+                UpdateClusterCells(d3d, resources, scene);
+                UpdateSoftwareInstances(d3d, resources, scene);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
+                resources.swFrameCpuMaxMs = (std::max)(resources.swFrameCpuMaxMs, ms); resources.swFrameCpuSumMs += ms; resources.swFrameCpuCount++;
+            }
             resources.constants.app.skyRadiance = { config.scene.skyColor.x * config.scene.skyIntensity, config.scene.skyColor.y  * config.scene.skyIntensity, config.scene.skyColor.z  * config.scene.skyIntensity };
 
             // Update the camera constant buffer

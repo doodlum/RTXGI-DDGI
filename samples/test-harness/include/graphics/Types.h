@@ -55,6 +55,7 @@ namespace Graphics
         float3  shadingNormal;                // 60
         float   hitT;                         // 64
         uint    hitKind;                      // 68
+        float3  emissive;                     // 80: radiance the surface emits
     };
 
     struct PackedPayload
@@ -69,8 +70,9 @@ namespace Graphics
                                        //                 W: 16: Metallic          16: Roughness
         uint3  packed1;                // 32              X: 16: ShadingNormal X   16: ShadingNormal Y
                                        //                 Y: 16: ShadingNormal Z   16: Opacity
-                                       //                 Z: 16: Hit Kind          16: Unused
-                                       // 44
+                                       //                 Z: 16: Hit Kind          16: Emissive R
+        uint   packed2;                // 44              16: Emissive G       16: Emissive B
+                                       // 48
     };
 
     struct ProbeVisualizationPayload

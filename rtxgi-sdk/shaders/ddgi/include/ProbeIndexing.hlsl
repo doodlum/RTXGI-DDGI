@@ -239,6 +239,7 @@ float3 DDGIGetProbeUV(int probeIndex, float2 octantCoordinates, int numProbeInte
 // Probe Classification
 //------------------------------------------------------------------------
 
+#if !RTXGI_DDGI_SM50_FIXED // (a load from a typed UAV of a format Direct3D 11.0 cannot load: not compiled where it must not be used)
 /**
  * Loads and returns the probe's classification state (from a RWTexture2DArray).
  */
@@ -256,6 +257,7 @@ float DDGILoadProbeState(int probeIndex, RWTexture2DArray<float4> probeData, DDG
 
     return state;
 }
+#endif
 
 /**
  * Loads and returns the probe's classification state (from a Texture2DArray).

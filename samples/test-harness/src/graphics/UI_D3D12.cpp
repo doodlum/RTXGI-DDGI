@@ -32,7 +32,7 @@ namespace Graphics
                 D3D12_CPU_DESCRIPTOR_HANDLE CPUHandle = {};
                 CPUHandle.ptr += d3dResources.srvDescHeapStart.ptr + (Graphics::D3D12::DescriptorHeapOffsets::SRV_IMGUI_FONTS * d3dResources.srvDescHeapEntrySize);
 
-                D3D12_GPU_DESCRIPTOR_HANDLE GPUHandle = d3dResources.srvDescHeap->GetGPUDescriptorHandleForHeapStart();
+                D3D12_GPU_DESCRIPTOR_HANDLE GPUHandle = rtxgi::HeapStartGPU(d3dResources.srvDescHeap);
                 GPUHandle.ptr += (Graphics::D3D12::DescriptorHeapOffsets::SRV_IMGUI_FONTS * d3dResources.srvDescHeapEntrySize);
 
                 // Initialize ImGui

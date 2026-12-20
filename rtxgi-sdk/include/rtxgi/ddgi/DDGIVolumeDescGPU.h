@@ -38,6 +38,12 @@ struct DDGIVolumeResourceIndices
     uint     probeVariabilityAverageUAVIndex;    // Index of the probe variability average UAV on the descriptor heap or in a RWTexture2DArray resource Array
     uint     probeVariabilityAverageSRVIndex;    // Index of the probe variability average SRV on the descriptor heap or in a Texture2DArray resource array
     //------------------------------------------------- 48B
+    uint     probeScheduleUAVIndex;              // Per-probe scheduling (optional, 0xFFFFFFFF: off): a texel per probe (as Probe Data), x: what the probe does
+                                                 // this frame (RTXGI_DDGI_PROBE_SCHEDULE_*), y: its ray rotation's generation (a probe's rays turn when it traces)
+    uint     probeScheduleSRVIndex;
+    uint     rayHitCacheUAVIndex;                // The application's ray hit cache (2 texture arrays from this index), for lighting only updates
+    uint     rayHitCacheSRVIndex;
+    //------------------------------------------------- 64B
 };
 
 /**

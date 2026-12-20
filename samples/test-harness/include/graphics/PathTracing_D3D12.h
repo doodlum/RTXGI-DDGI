@@ -28,6 +28,10 @@ namespace Graphics
                 Shaders::ShaderRTPipeline    shaders;
 
                 ID3D12StateObject*           rtpso = nullptr;
+
+                Shaders::ShaderProgram       swCS;            // software ray tracing
+
+                ID3D12PipelineState*         swPSO = nullptr;
                 ID3D12StateObjectProperties* rtpsoInfo = nullptr;
 
                 uint32_t                     shaderTableSize = 0;
