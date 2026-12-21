@@ -160,7 +160,11 @@ float3 DDGIGetVolumeIrradiance(
 
         // Occlusion test
         float chebyshevWeight = 1.f;
+    #if defined(RTXGI_DDGI_VISIBILITY_TEST) && !RTXGI_DDGI_VISIBILITY_TEST
+        if (false) // (testing: no visibility weight)
+    #else
         if(biasedPosToAdjProbeDist > filteredDistance.x) // occluded
+    #endif
         {
             // v must be greater than 0, which is guaranteed by the if condition above.
             float v = biasedPosToAdjProbeDist - filteredDistance.x;

@@ -218,9 +218,7 @@ namespace Configs
             if (tokens[2].compare("traceShare") == 0) { Store(data, config.ddgi.acTraceShare); return true; }
             if (tokens[2].compare("newTraces") == 0) { Store(data, config.ddgi.acNewTraces); return true; }
             if (tokens[2].compare("raysPerFrame") == 0) { Store(data, config.ddgi.acRaysPerFrame); return true; }
-            if (tokens[2].compare("rpfHysteresis") == 0) { Store(data, config.ddgi.acRpfHysteresis); return true; }
-            if (tokens[2].compare("rpfWindow") == 0) { Store(data, config.ddgi.acRpfWindow); return true; }
-            if (tokens[2].compare("rpfSliceBlend") == 0) { Store(data, config.ddgi.acRpfSliceBlend); return true; }
+            if (tokens[2].compare("rayBudget") == 0) { Store(data, config.ddgi.acRayBudget); return true; }
             if (tokens[2].compare("rpfBlendEvery") == 0) { Store(data, config.ddgi.acRpfBlendEvery); return true; }
             if (tokens[2].compare("rpfBlendThreshold") == 0) { Store(data, config.ddgi.acRpfBlendThreshold); return true; }
             if (tokens[2].compare("rayMode") == 0) { Store(data, config.ddgi.acRayMode); return true; }
@@ -254,7 +252,6 @@ namespace Configs
             if (tokens[3].compare("probeNumIrradianceTexels") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeNumIrradianceTexels); return true; }
             if (tokens[3].compare("probeNumDistanceTexels") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeNumDistanceTexels); return true; }
             if (tokens[3].compare("probeHysteresis") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeHysteresis); return true; }
-            if (tokens[3].compare("unbiasedBlend") == 0) { Store(data, config.ddgi.volumes[volumeIndex].unbiasedBlend); return true; }
             if (tokens[3].compare("probeNormalBias") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeNormalBias); return true; }
             if (tokens[3].compare("probeViewBias") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeViewBias); return true; }
             if (tokens[3].compare("probeMaxRayDistance") == 0) { Store(data, config.ddgi.volumes[volumeIndex].probeMaxRayDistance); return true; }

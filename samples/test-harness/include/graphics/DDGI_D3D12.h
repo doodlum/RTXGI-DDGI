@@ -97,6 +97,8 @@ namespace Graphics
                 {
                     ID3D12Resource*          schedule = nullptr;   // a texel a probe: x mode (RTXGI_DDGI_PROBE_SCHEDULE_*), y rotation generation
                     ID3D12Resource*          hitCache[2] = {};     // the traced rays' hits (ProbeTraceRGS.hlsl)
+                    ID3D12Resource*          blendPrev = nullptr;  // incremental blend: a traced ray's value before its trace (the hit cache's index + 2)
+                    ID3D12Resource*          blendSum[2] = {};     // incremental blend: the irradiance and distance texels' ray sums (+ 3, + 4)
                     ID3D12Resource*          upload = nullptr;     // the schedule's texels, a slot per frame in flight
                     UINT8*                   uploadPtr = nullptr;
                     UINT64                   uploadSlotBytes = 0;
@@ -109,8 +111,11 @@ namespace Graphics
                     std::vector<uint8_t>     mode;                 // this frame's
                     std::vector<float>       history;              // this frame's history weight for a new probe (-1: by its frames)
                     std::vector<uint64_t>    lastUpdate;           // the frame it was last traced or lit (its hysteresis follows)
+                    std::vector<uint32_t>    rpfTraces;            // rays per frame: its slices traced so far (its slice and cycle)
+                    std::vector<uint32_t>    rpfSlice, rpfCycle;   // this frame's (a new probe: every slice, the last as its own)
                     rtxgi::float3            startOrigin = {};     // the volume's (effective) origin when the schedule started
                     rtxgi::int3              gridBase = {};        // grid coordinate 0's place, in cells from there, as last seen
+                    uint64_t                 lastScroll = ~0ull;   // the frame it last scrolled (~0: never)
                     bool                     started = false;
                     std::deque<uint32_t>     queue;
                     bool                     copy = false;         // this frame's schedule waits to be copied
@@ -118,7 +123,9 @@ namespace Graphics
                 std::vector<ProbeSchedule>   probeSchedules;
                 uint64_t                     acTraceCursor = 0;
                 uint64_t                     acRelightCursor = 0;
-                uint64_t                     acDynamicCursor = 0;  // the moving object served first (when the trace share runs out)
+                uint64_t                     acDynamicCursor = 0;
+                uint32_t                     acRpfK = 0;           // rays per frame: a probe's rays a trace (from the ray budget)
+                uint64_t                     acRpfCursor = 0;      // rays per frame, under the budget: the round robin's next probe  // the moving object served first (when the trace share runs out)
                 UINT                         acDynamic = 0;        // this frame's probes traced for moving objects
 
                 // RTXGI_PROBE_INSIDE=1: the finest volume's probes inside a moving object (their data read back each frame)

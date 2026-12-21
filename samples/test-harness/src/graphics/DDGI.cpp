@@ -174,7 +174,9 @@ namespace Graphics
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_RAYS_PER_PROBE", numRays.c_str());
             #endif
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY", std::to_wstring(volumeDesc.probeBlendingUseScrollSharedMemory));
-                Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_UNBIASED", std::to_wstring(volumeDesc.probeBlendingUnbiased));
+                // (the incremental blend: RTXGI_BLEND_FULL=1 off)
+                Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_INCREMENTAL", (getenv("RTXGI_BLEND_FULL") && atoi(getenv("RTXGI_BLEND_FULL")) != 0) ? L"0" : L"1");
+                if (const char* e = getenv("RTXGI_CYCLE_ROT")) Shaders::AddDefine(shader, L"RTXGI_DDGI_CYCLE_RAY_ROTATION", std::to_wstring(atoi(e)));  // (testing)
 
             #if !RTXGI_DDGI_RESOURCE_MANAGEMENT && !RTXGI_DDGI_USE_SHADER_CONFIG_FILE && !RTXGI_DDGI_BINDLESS_RESOURCES
                 if (spirv) Shaders::AddDefine(shader, L"OUTPUT_REGISTER", L"2"); // Note: this register differs for irradiance vs. distance
@@ -205,7 +207,9 @@ namespace Graphics
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_RAYS_PER_PROBE", numRays.c_str());
             #endif
                 Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY", std::to_wstring(volumeDesc.probeBlendingUseScrollSharedMemory));
-                Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_UNBIASED", std::to_wstring(volumeDesc.probeBlendingUnbiased));
+                // (the incremental blend: RTXGI_BLEND_FULL=1 off)
+                Shaders::AddDefine(shader, L"RTXGI_DDGI_BLEND_INCREMENTAL", (getenv("RTXGI_BLEND_FULL") && atoi(getenv("RTXGI_BLEND_FULL")) != 0) ? L"0" : L"1");
+                if (const char* e = getenv("RTXGI_CYCLE_ROT")) Shaders::AddDefine(shader, L"RTXGI_DDGI_CYCLE_RAY_ROTATION", std::to_wstring(atoi(e)));  // (testing)
 
             #if !RTXGI_DDGI_RESOURCE_MANAGEMENT && !RTXGI_DDGI_USE_SHADER_CONFIG_FILE && !RTXGI_DDGI_BINDLESS_RESOURCES
                 if (spirv) Shaders::AddDefine(shader, L"OUTPUT_REGISTER", L"3"); // Note: this register differs for irradiance vs. distance

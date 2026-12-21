@@ -57,7 +57,6 @@ namespace Configs
         uint32_t           probeNumDistanceTexels = 0;
 
         float              probeHysteresis = 0.f;
-        bool               unbiasedBlend = false;  // blend the history without a bias to dark (DDGIVolumeDesc::probeBlendingUnbiased)
         float              probeMaxRayDistance = 0.f;
         float              probeNormalBias = 0.f;
         float              probeViewBias = 0.f;
@@ -94,6 +93,8 @@ namespace Configs
         bool showProbes = false;
         bool showTextures = false;
         bool showIndirect = false;
+        uint32_t gatherBlockSize = 4;     // (its blocks' side in pixels: 2, 4 or 8)
+        bool gatherBlock = true;          // the indirect gather once a 4 x 4 block, upscaled by depth min/max (IndirectCS.hlsl); off: every pixel
         bool insertPerfMarkers = true;
         bool shaderExecutionReordering = false;
         uint32_t selectedVolume = 0;
@@ -118,10 +119,8 @@ namespace Configs
         uint32_t           acProbeBudget = 512;
         float              acTraceShare = 0.16f;
         uint32_t           acNewTraces = 4;     // a new probe's traces before the round robin (relocation and classification settle)
+        uint32_t           acRayBudget = 100000; // rays per frame: the frame's rays (0: none, every probe raysPerFrame); new probes' (all their rays) first, the rest a probe's slice each, round robin
         uint32_t           acRaysPerFrame = 0;  // (not 0) every probe every frame: this many of its rays traced, a fixed set (its rest kept), new probes all
-        float              acRpfHysteresis = 0.f; // (raysPerFrame) the blend's hysteresis (the rays are a running window already)
-        float              acRpfWindow = 1.f;   // (raysPerFrame) the blend's running mean over about this many full sets of rays
-        bool               acRpfSliceBlend = false; // (raysPerFrame) blend only the frame's slice (cheaper, wobbles); off: every ray, no hysteresis but rpfHysteresis
         uint32_t           acRpfBlendEvery = 1; // (raysPerFrame, full blend) a probe blended every this many frames, in turn
         float              acRpfBlendThreshold = 0.01f; // (raysPerFrame, full blend) > 0: a probe blended only when a traced ray changed by more than this (radiance, [0, 1]) or 5% of the spacing (distance); 0: every rpfBlendEvery frames
         int                acRayMode = 0;       // ddgi.ac.rayMode: the probes' rays 0: per probe (spherical Fibonacci), 1: per probe on the lattice, 2: lattice segments (raysPerFrame), 3: lattice lines (raysPerFrame); env RTXGI_LATTICE / RTXGI_SW_SEGMENTS / RTXGI_SW_LINES set it before the file

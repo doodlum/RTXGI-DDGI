@@ -86,9 +86,13 @@ float3 GatherIrradiance(float3 worldPos, float3 normal)
 #ifndef GATHER_BLOCK
 #define GATHER_BLOCK 0
 #endif
-#ifndef GATHER_BLOCK_TENT
-#define GATHER_BLOCK_TENT 6.f // (pixels: a block's weight falls to 0 this far from where it was lit)
+#ifndef GATHER_BLOCK_SIZE
+#define GATHER_BLOCK_SIZE 4 // (pixels: a block's side, 2, 4 or 8; the UI's Upscale Block)
 #endif
+#ifndef GATHER_BLOCK_TENT
+#define GATHER_BLOCK_TENT (1.5f * GATHER_BLOCK_SIZE) // (pixels: a block's weight falls to 0 this far from where it was lit)
+#endif
+#define GATHER_RING (16 / GATHER_BLOCK_SIZE + 2) // (a 16 x 16 pixel group's blocks and the ring around them, a side)
 
 #if GATHER_BLOCK
 // RTXGI_GATHER_BLOCK: the indirect light gathered once per 4 x 4 pixel block, then upscaled (after the min / max depth
@@ -102,15 +106,23 @@ float3 GatherIrradiance(float3 worldPos, float3 normal)
 #if GATHER_BLOCK == 2
 // (the group's 4 x 4 blocks and the ring around them: each block's lit irradiance (alpha 0: none), its lit pixel's
 // place, position and normal, loaded once)
-groupshared float4 gsBlockIrr[36];
-groupshared float3 gsBlockPos[36];
-groupshared uint gsBlockPx[36];      // the lit pixel: x | y << 16
-groupshared float3 gsBlockNrm[36];
+groupshared float4 gsBlockIrr[GATHER_RING * GATHER_RING];
+groupshared float3 gsBlockPos[GATHER_RING * GATHER_RING];
+groupshared uint gsBlockPx[GATHER_RING * GATHER_RING];      // the lit pixel: x | y << 16
+groupshared float3 gsBlockNrm[GATHER_RING * GATHER_RING];
 [numthreads(16, 16, 1)]
 #else
+// (pass 1: 256 threads, 8 x 8 blocks: the pixels shared out, each block's nearest or farthest pixel found with
+// atomics on (depth's bits, the low 6 the pixel's index in its block); then a thread a block gathers)
+// (2 x 2: a thread a block, its 4 pixels in a loop: cheaper there)
+groupshared uint gsBlockKey[64];
+#if GATHER_BLOCK_SIZE == 2
 [numthreads(8, 8, 1)]
+#else
+[numthreads(16, 16, 1)]
 #endif
-void CS(uint3 DispatchThreadID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+#endif
+void CS(uint3 DispatchThreadID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex, uint3 GroupThreadID : SV_GroupThreadID)
 {
     RWTexture2D<float4> GBufferA = GetRWTex2D(GBUFFERA_INDEX);
     RWTexture2D<float4> GBufferB = GetRWTex2D(GBUFFERB_INDEX);
@@ -120,15 +132,16 @@ void CS(uint3 DispatchThreadID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID
     GBufferA.GetDimensions(size.x, size.y);
     const float3 cameraPosition = GetCamera().position;
 #if GATHER_BLOCK == 1
+#if GATHER_BLOCK_SIZE == 2
     const uint2 block = DispatchThreadID.xy;
-    const uint2 base = block * 4u;
+    const uint2 base = block * 2u;
     if (any(base >= size)) return;
     const bool nearest = ((block.x + block.y) & 1u) == 0u;
     int best = -1;
     float bestDepth = nearest ? 1e30f : -1.f;
-    [unroll] for (uint i = 0u; i < 16u; i++)
+    [unroll] for (uint i = 0u; i < 4u; i++)
     {
-        const uint2 q = base + uint2(i & 3u, i >> 2);
+        const uint2 q = base + uint2(i & 1u, i >> 1);
         if (any(q >= size) || GBufferA.Load(q).a <= 0.f) continue;
         const float depth = length(GBufferB.Load(q).xyz - cameraPosition);
         if (nearest ? depth < bestDepth : depth > bestDepth) { bestDepth = depth; best = int(i); }
@@ -136,16 +149,53 @@ void CS(uint3 DispatchThreadID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID
     float4 result = float4(0.f, 0.f, 0.f, 0.f);
     if (best >= 0)
     {
-        const uint2 q = base + uint2(uint(best) & 3u, uint(best) >> 2);
+        const uint2 q = base + uint2(uint(best) & 1u, uint(best) >> 1);
         result = float4(GatherIrradiance(GBufferB.Load(q).xyz, GBufferC.Load(q).xyz), 1.f + float(best));
     }
+#else
+    const uint S = uint(GATHER_BLOCK_SIZE);
+    const uint tile = 8u * S;  // (the group's pixels, a side)
+    const uint2 firstBlock = GroupID.xy * 8u;
+    if (GroupIndex < 64u)
+    {
+        const uint2 b = firstBlock + uint2(GroupIndex % 8u, GroupIndex / 8u);
+        gsBlockKey[GroupIndex] = (((b.x + b.y) & 1u) == 0u) ? 0xFFFFFFFFu : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = GroupIndex; i < tile * tile; i += 256u)
+    {
+        const uint2 local = uint2(i % tile, i / tile);
+        const uint2 q = GroupID.xy * tile + local;
+        if (any(q >= size) || GBufferA.Load(q).a <= 0.f) continue;
+        const uint2 lb = local / S;
+        const uint2 block = firstBlock + lb;
+        const float depth = length(GBufferB.Load(q).xyz - cameraPosition);
+        const uint key = (asuint(depth) & ~63u) | ((local.x % S) + (local.y % S) * S);
+        if (((block.x + block.y) & 1u) == 0u) InterlockedMin(gsBlockKey[lb.x + lb.y * 8u], key);
+        else InterlockedMax(gsBlockKey[lb.x + lb.y * 8u], key);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (GroupIndex >= 64u) return;
+    const uint2 block = firstBlock + uint2(GroupIndex % 8u, GroupIndex / 8u);
+    const uint2 base = block * S;
+    if (any(base >= size)) return;
+    const uint key = gsBlockKey[GroupIndex];
+    const bool nearest = ((block.x + block.y) & 1u) == 0u;
+    float4 result = float4(0.f, 0.f, 0.f, 0.f);
+    if (nearest ? key != 0xFFFFFFFFu : key != 0u)
+    {
+        const uint best = key & 63u;
+        const uint2 q = base + uint2(best % S, best / S);
+        result = float4(GatherIrradiance(GBufferB.Load(q).xyz, GBufferC.Load(q).xyz), 1.f + float(best));
+    }
+#endif
     DDGIOutput[uint2(block.x, size.y + block.y)] = result;
 #else
-    const int2 blocks = int2((size + 3u) / 4u);
-    const int2 groupBlock = int2(GroupID.xy) * 4 - 1;  // (the ring's first block)
-    if (GroupIndex < 36u)
+    const int2 blocks = int2((size + uint(GATHER_BLOCK_SIZE - 1)) / uint(GATHER_BLOCK_SIZE));
+    const int2 groupBlock = int2(GroupID.xy) * (16 / GATHER_BLOCK_SIZE) - 1;  // (the ring's first block)
+    if (GroupIndex < uint(GATHER_RING * GATHER_RING))
     {
-        const int2 b = groupBlock + int2(GroupIndex % 6u, GroupIndex / 6u);
+        const int2 b = groupBlock + int2(GroupIndex % uint(GATHER_RING), GroupIndex / uint(GATHER_RING));
         float4 lit = float4(0.f, 0.f, 0.f, 0.f);
         float3 posB = float3(0.f, 0.f, 0.f);
         uint px = 0u;
@@ -156,7 +206,7 @@ void CS(uint3 DispatchThreadID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID
             if (lit.a > 0.f)
             {
                 const uint index = uint(lit.a + 0.5f) - 1u;
-                const uint2 r = uint2(b) * 4u + uint2(index & 3u, index >> 2);
+                const uint2 r = uint2(b) * uint(GATHER_BLOCK_SIZE) + uint2(index % uint(GATHER_BLOCK_SIZE), index / uint(GATHER_BLOCK_SIZE));
                 posB = GBufferB.Load(r).xyz;
                 px = r.x | (r.y << 16);
                 nrmB = GBufferC.Load(r).xyz;
@@ -178,13 +228,13 @@ void CS(uint3 DispatchThreadID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID
         const float3 pos = GBufferB.Load(q).xyz;
         const float3 nrm = GBufferC.Load(q).xyz;
         const float tol = 0.01f * length(pos - cameraPosition) + 0.001f;
-        const int2 local = int2(q / 4u) - groupBlock;  // (this pixel's block in the group's ring, 1 to 4)
+        const int2 local = int2(q / uint(GATHER_BLOCK_SIZE)) - groupBlock;  // (this pixel's block in the group's ring)
         float3 sum = 0.f;
         float wsum = 0.f;
         [unroll] for (int k = 0; k < 9; k++)
         {
             const int2 l = local + int2(k % 3 - 1, k / 3 - 1);
-            const uint s = uint(l.x + l.y * 6);
+            const uint s = uint(l.x + l.y * GATHER_RING);
             const float4 lit = gsBlockIrr[s];
             if (lit.a <= 0.f) continue;
             const uint packed = gsBlockPx[s];

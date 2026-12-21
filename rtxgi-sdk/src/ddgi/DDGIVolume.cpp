@@ -27,7 +27,7 @@ namespace rtxgi
     int GetDDGIVolumeNumRTVDescriptors() { return 2; }
     // 6 the SDK's, then 3 an application may use for per-probe scheduling (DDGIVolumeResourceIndices: the probe
     // schedule, and a ray hit cache of 2 texture arrays)
-    int GetDDGIVolumeNumTex2DArrayDescriptors() { return 9; }
+    int GetDDGIVolumeNumTex2DArrayDescriptors() { return 12; }  // (the application's: its schedule, ray hit cache, previous ray values and blend sums)
     int GetDDGIVolumeNumResourceDescriptors() { return 2 * GetDDGIVolumeNumTex2DArrayDescriptors(); } // Multiplied by 2 to account for UAV *and* SRV descriptors
 
     bool ValidateShaderBytecode(const ShaderBytecode& bytecode)

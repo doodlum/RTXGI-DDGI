@@ -163,6 +163,22 @@ static uint2 g_RpfUAVs = uint2(0, 0);   // the ray data's, the schedule's
 static DDGIVolumeDescGPU g_RpfVolume;
 
 void RayGenTrace();
+
+// ---[ Incremental blend (ProbeBlendingCS.hlsl's RTXGI_DDGI_BLEND_INCREMENTAL) ]---
+// A traced ray's value before this trace, kept until the blend has added the ray's change to its probe's sums (the
+// distance blend clears it, w all ones). Only the oldest is kept: a second trace before the blend leaves it. Fixed rays
+// only (rays per frame): a turned ray's change is not a change of the same ray.
+static uint g_BlendPrevUAV = 0xFFFFFFFFu;
+void BlendPrevStore(uint3 coords, float3 radiance, float distance)
+{
+    if (g_BlendPrevUAV == 0xFFFFFFFFu) return;
+    RWTexture2DArray<float4> Prev = GetRWTex2DArray(g_BlendPrevUAV);
+    if (asuint(Prev[coords].w) == 0xFFFFFFFFu) Prev[coords] = float4(radiance, distance);
+}
+uint BlendPrevUAV(DDGIVolumeResourceIndices resourceIndices, bool fixedRays)
+{
+    return (fixedRays && resourceIndices.rayHitCacheUAVIndex != 0xFFFFFFFFu) ? resourceIndices.rayHitCacheUAVIndex + 2u : 0xFFFFFFFFu;
+}
 #if defined(SW_HAS_LINES) && RTXGI_DDGI_LATTICE_RAYS
 void ProbeLineGen();
 void ProbeSegmentTrace();
@@ -243,14 +259,19 @@ void RayGenTrace()
     // Per-probe scheduling: what this probe does this frame, and its own ray rotation
     uint scheduleMode = RTXGI_DDGI_PROBE_SCHEDULE_TRACE;
     float4 rayRotation = volume.probeRayRotation;
+    bool fixedRays = false;
+    bool traceAsleep = false;  // (rays per frame: the schedule's z, bit 28)
     if (resourceIndices.probeScheduleUAVIndex != 0xFFFFFFFF)
     {
         RWTexture2DArray<float4> ProbeSchedule = GetRWTex2DArray(resourceIndices.probeScheduleUAVIndex);
-        const uint2 schedule = asuint(ProbeSchedule[DDGIGetProbeTexelCoords(probeIndex, volume)].xy);
+        const float4 scheduleTexel = ProbeSchedule[DDGIGetProbeTexelCoords(probeIndex, volume)];
+        const uint2 schedule = asuint(scheduleTexel.xy);
         scheduleMode = schedule.x;
         if (scheduleMode == RTXGI_DDGI_PROBE_SCHEDULE_SKIP) return;
-        // (ddgi.ac.raysPerFrame: generation ~0, the probe's rays fixed, not turned: a slice of them traced a frame)
-        rayRotation = schedule.y == 0xFFFFFFFFu ? float4(0.f, 0.f, 0.f, 1.f) : DDGIGetScheduledRayRotation(probeIndex, schedule.y);
+        // (ddgi.ac.raysPerFrame: generation ~0, a slice of the probe's rays traced a frame, each turned at its trace)
+        rayRotation = schedule.y == 0xFFFFFFFFu ? DDGIGetCycleRayRotation(uint(probeIndex), uint(rayIndex), scheduleTexel, 0u) : DDGIGetScheduledRayRotation(probeIndex, schedule.y);
+        fixedRays = schedule.y == 0xFFFFFFFFu;
+        traceAsleep = fixedRays && ((asuint(scheduleTexel.z) >> 28) & 1u) != 0u;
     }
 
     // Get the probe data texture array
@@ -260,7 +281,15 @@ void RayGenTrace()
     float probeState = DDGILoadProbeState(probeIndex, ProbeData, volume);
 
     // Early out: do not shoot rays when the probe is inactive *unless* it is one of the "fixed" rays used by probe classification
-    if (probeState == RTXGI_DDGI_PROBE_STATE_INACTIVE && rayIndex >= RTXGI_DDGI_NUM_FIXED_RAYS)
+    // (rays per frame: an inactive probe traces its slice too. Its incremental sums follow only the rays traced, and
+    // when it wakes it is lit from them at once: rays it skipped while asleep would be stale (the probe before's, after
+    // a scroll) until their slice came round again.)
+// (RPF_TRACE_INACTIVE: 1, only in a volume that scrolled lately (the stale rays are a scroll's); 2, always; 0, never)
+#ifndef RPF_TRACE_INACTIVE
+#define RPF_TRACE_INACTIVE 1
+#endif
+    const bool asleepTraced = fixedRays && (RPF_TRACE_INACTIVE == 2 || (RPF_TRACE_INACTIVE == 1 && traceAsleep) || scheduleMode == RTXGI_DDGI_PROBE_SCHEDULE_NEW);
+    if (probeState == RTXGI_DDGI_PROBE_STATE_INACTIVE && rayIndex >= RTXGI_DDGI_NUM_FIXED_RAYS && !asleepTraced)
     {
         // Its hit cache holds nothing of this ray now: a lighting only update after the probe wakes traces it instead
         if (scheduleMode != RTXGI_DDGI_PROBE_SCHEDULE_RELIGHT)
@@ -280,6 +309,14 @@ void RayGenTrace()
     // Get the coordinates for the probe ray in the RayData texture array
     // Note: probe index is the scroll adjusted index (if scrolling is enabled)
     uint3 outputCoords = DDGIGetRayDataTexelCoords(rayIndex, probeIndex, volume);
+
+    // (the incremental blend: the ray's value before this trace)
+    g_BlendPrevUAV = BlendPrevUAV(resourceIndices, fixedRays);
+    if (g_BlendPrevUAV != 0xFFFFFFFFu)
+    {
+        RWTexture2DArray<float4> RayDataPrev = GetRWTex2DArray(resourceIndices.rayDataUAVIndex);
+        BlendPrevStore(outputCoords, DDGILoadProbeRayRadiance(RayDataPrev, outputCoords, volume), DDGILoadProbeRayDistance(RayDataPrev, outputCoords, volume));
+    }
 
 #if RPF_CHANGE
     // (the change driven blend: the ray's value before the trace, RayGen above)
@@ -1159,7 +1196,8 @@ void LineStore(RWTexture2DArray<float4> RayData, uint3 coords, DDGIVolumeDescGPU
     bool check, uint scheduleUAV, uint3 scheduleTexel)
 {
     float4 old = float4(0.f, 0.f, 0.f, 0.f);
-    if (check) old = float4(DDGILoadProbeRayRadiance(RayData, coords, volume), DDGILoadProbeRayDistance(RayData, coords, volume));
+    if (check || g_BlendPrevUAV != 0xFFFFFFFFu) old = float4(DDGILoadProbeRayRadiance(RayData, coords, volume), DDGILoadProbeRayDistance(RayData, coords, volume));
+    BlendPrevStore(coords, old.rgb, old.w);
     if (kind == 0u) DDGIStoreProbeRayMiss(RayData, coords, volume, radiance);
     else if (kind == 1u) DDGIStoreProbeRayBackfaceHit(RayData, coords, volume, hitT);
     else if (kind == 2u) DDGIStoreProbeRayFrontfaceHit(RayData, coords, volume, saturate(radiance), hitT);
@@ -1196,6 +1234,7 @@ void ProbeLineGen()
     Texture2DArray<float4> ProbeData = GetTex2DArray(resourceIndices.probeDataSRVIndex);
     RWTexture2DArray<float4> RayData = GetRWTex2DArray(resourceIndices.rayDataUAVIndex);
     const bool scheduled = resourceIndices.probeScheduleUAVIndex != 0xFFFFFFFF;
+    g_BlendPrevUAV = BlendPrevUAV(resourceIndices, scheduled);  // (lines: the lattice's fixed rays)
     RaytracingAccelerationStructure SceneTLAS = GetAccelerationStructure(SCENE_TLAS_INDEX);
     StructuredBuffer<Light> Lights = GetLights();
 
@@ -1402,6 +1441,7 @@ void ProbeSegmentResolve()
         if (!fixedRay) radiance = ProbeTraceMissRadiance(DDGIGetProbeWorldPosition(float3(s.coords), s.volume, ProbeData), direction, s.volume.probeMaxRayDistance, s.volumeIndex, DDGIVolumes, DDGIVolumeBindless);
     }
     const bool scheduled = s.resourceIndices.probeScheduleUAVIndex != 0xFFFFFFFF;
+    g_BlendPrevUAV = BlendPrevUAV(s.resourceIndices, scheduled);  // (segments: the lattice's fixed rays)
     const uint3 scheduleTexel = DDGIGetProbeTexelCoords(probeIndex, s.volume);
     uint mode = RTXGI_DDGI_PROBE_SCHEDULE_TRACE;
     if (scheduled) mode = asuint(GetRWTex2DArray(s.resourceIndices.probeScheduleUAVIndex)[scheduleTexel].x);

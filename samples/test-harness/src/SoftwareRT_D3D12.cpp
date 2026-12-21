@@ -51,6 +51,7 @@ namespace Graphics
         static const UINT SW_GEOMETRY_OPAQUE = 0x80000000u;
         static const UINT SW_GEOMETRY_MIRRORED = 0x40000000u;
 
+        static bool g_voxelsStale = false;  // the voxel clipmap missed updates (the probe rays traced the triangles)
         static float AsFloat(UINT u) { float f; memcpy(&f, &u, sizeof(f)); return f; }
         static UINT AsUint(float f) { UINT u; memcpy(&u, &f, sizeof(u)); return u; }
 
@@ -455,6 +456,7 @@ namespace Graphics
             // (RTXGI_SW_VOXEL_CELLS=1: so too: the voxels are built from the cells, and voxel rays pass over them)
             static const bool voxelCells = getenv("RTXGI_SW_VOXEL_CELLS") && atoi(getenv("RTXGI_SW_VOXEL_CELLS")) != 0;
             const bool voxels = d3d.softwareVoxels && !voxelTriShadow && !voxelHybrid && !voxelCells;
+            if (!voxels && resources.swVoxels) g_voxelsStale = true;  // (UpdateSoftwareVoxels: when they are back, built again whole)
             const bool cellsLive = !voxels && d3d.softwareClusters && resources.swClusterFlatLive;
             if (cellsLive || voxels) { if (!g_top.statics.empty()) { g_top.statics.clear(); g_top.staticNodes.clear(); } g_top.built = false; }
             else if (!g_top.built || resources.swInstStaticDirty || staticEpoch != scene.staticEpoch)
@@ -495,9 +497,10 @@ namespace Graphics
                 static UINT seenLive = 0xFFFFFFFFu;
                 static size_t seenCount = ~static_cast<size_t>(0);
                 static bool seenCells = false;
-                if (seenEpoch != scene.staticEpoch || seenLive != resources.swClusterLiveEpoch || seenCount != scene.instances.size() || seenCells != cellsLive || g_top.liveWords.size() != liveCount)
+                static bool seenVoxels = false;  // (the probe rays' geometry switched: the voxels take every instance, the triangles only some)
+                if (seenEpoch != scene.staticEpoch || seenLive != resources.swClusterLiveEpoch || seenCount != scene.instances.size() || seenCells != cellsLive || seenVoxels != voxels || g_top.liveWords.size() != liveCount)
                 {
-                    seenEpoch = scene.staticEpoch; seenLive = resources.swClusterLiveEpoch; seenCount = scene.instances.size(); seenCells = cellsLive;
+                    seenEpoch = scene.staticEpoch; seenLive = resources.swClusterLiveEpoch; seenCount = scene.instances.size(); seenCells = cellsLive; seenVoxels = voxels;
                     g_top.candidates.clear();
                     g_top.liveWords.assign(liveCount, 0u);
                     for (UINT i = 0; i < static_cast<UINT>(scene.instances.size()); i++)
@@ -1447,6 +1450,13 @@ namespace Graphics
             Shaders::AddDefine(cs, L"SW_GROUP_Y", std::to_wstring(groupY));
             for (const auto& define : extraDefines) Shaders::AddDefine(cs, define.first, define.second);
 
+            // (RTXGI_LOG_DEFINES=<file>: each compile's defines appended to it, testing)
+            if (const char* defLog = getenv("RTXGI_LOG_DEFINES"))
+            {
+                std::wofstream f(defLog, std::ios::app);
+                f << L"== " << rayGen << L" frame " << d3d.frameNumber << L"\n";
+                for (const DxcDefine& define : cs.defines) f << define.Name << L"=" << (define.Value ? define.Value : L"") << L"\n";
+            }
             if (!Shaders::Compile(d3d.shaderCompiler, cs, false)) return false;
             return CreateComputePSO(d3d.device, resources.rootSignature, cs, pso);
         }
@@ -1516,6 +1526,8 @@ namespace Graphics
                 CreateRawSRV(d3d, resources, resources.swVoxels, resources.swProxyRootSlot + 22);
                 fresh = true;
             }
+            // (the probe rays traced the triangles a while: the clipmap is stale, built again whole)
+            if (g_voxelsStale) { fresh = true; g_voxelsStale = false; }
             static const bool rebuildAll = getenv("RTXGI_SW_VOXEL_REBUILD") && atoi(getenv("RTXGI_SW_VOXEL_REBUILD")) != 0;
             bool dirty[SWV_ALLOC_LEVELS] = {};
             int before[SWV_ALLOC_LEVELS][3] = {};  // a level's window before this frame's move (what is outside it is new)

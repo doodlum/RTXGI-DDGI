@@ -392,6 +392,20 @@ namespace Graphics
                     ImGui::SameLine(); AddQuestionMark("Trace rays with a TinyBVH CWBVH8 in compute shaders instead of DXR");
                     if (gfx.softwareRT)
                     {
+                        // Probe ray geometry: the BVH's triangles or the voxel clipmap (DDGI rebuilt; the probe rays' mode follows:
+                        // per probe on the BVH, segments on the voxels)
+                        {
+                            int geometry = gfx.softwareVoxels ? 1 : 0;
+                            const char* geometries[] = { "BVH (Triangles)", "Voxels" };
+                            if (ImGui::Combo("Probe Ray Geometry", &geometry, geometries, IM_ARRAYSIZE(geometries)))
+                            {
+                                gfx.softwareVoxels = geometry == 1;
+                                if (gfx.softwareVoxels) { gfx.softwareProxy = true; gfx.softwareClusters = true; }
+                                config.ddgi.acRayMode = 0; // (Fibonacci, turned at each trace: better than Segments on both)
+                                config.ddgi.rebuild = true;
+                            }
+                            ImGui::SameLine(); AddQuestionMark("What the software probe rays trace: the BVH's triangles (with Probe Rays: Per Probe, Fibonacci) or the static scene as a voxel clipmap, moving instances still as triangles (with Probe Rays: Segments). Switching recreates DDGI and sets Probe Rays to suit; it can be changed after.");
+                        }
                         ImGui::Checkbox("Simplified Proxy Probe Rays", &gfx.softwareProxy);
                         ImGui::SliderFloat("Small Instance Cull", &gfx.instanceCullSize, 0.0f, 0.05f, "%.4f");
                         ImGui::SameLine(); AddQuestionMark("Software rays skip an instance whose bounding radius is under this fraction of its distance from the camera (emissive instances are kept). 0: off.");
@@ -851,18 +865,6 @@ namespace Graphics
                     ImGui::SameLine(); AddQuestionMark("How the probes' rays are traced (ddgi.ac.rayMode). Per Probe (Fibonacci): the original's spherical Fibonacci directions, each ray marched alone. Per Probe (Lattice): 256 directions along the probe grid's lines, each ray marched alone. Segments: the lattice's rays marched only to the next probe on their line, then each ray's hit found by chaining the segments ahead (shares the march between the probes on a line). Lines: a whole line of probes marched by one thread. Segments and Lines need Rays / Probe / Frame over 0 (else per probe on the lattice). Recreates the volumes.");
                 }
 
-                if (config.ddgi.enabled && !config.ddgi.volumes.empty())
-                {
-                    bool unbiased = config.ddgi.volumes[0].unbiasedBlend;
-                    if (ImGui::Checkbox("Unbiased Probe Blending", &unbiased))
-                    {
-                        for (auto* list : { &config.ddgi.volumes, &config.ddgi.configuredVolumes })
-                            for (Configs::DDGIVolume& v : *list) v.unbiasedBlend = unbiased;
-                        config.ddgi.rebuild = true;
-                    }
-                    ImGui::SameLine(); AddQuestionMark("Probe blending without the original's bias to dark (ddgi.volume.N.unbiasedBlend): the history blended in linear space, and the large change, brightness clamp and smallest step rules applied either way. Recreates the volumes.");
-                }
-
                 if (config.ddgi.enabled)
                 {
                     ImGui::Checkbox("Prioritised Probe Updates (AC)", &config.ddgi.acProbeUpdates);
@@ -876,6 +878,9 @@ namespace Graphics
                         ImGui::SameLine(); AddQuestionMark("0: prioritised updates (the budget below). Over 0: every probe every frame, this many of its fixed rays traced (a different slice each frame, all of them over rays / this frames), the probe blended when one of them changed (the threshold below). Recreates the volumes.");
                         if (config.ddgi.acRaysPerFrame > 0)
                         {
+                            int budgetK = static_cast<int>(config.ddgi.acRayBudget / 1000u);
+                            if (ImGui::SliderInt("Ray Budget (thousands)", &budgetK, 0, 1000)) config.ddgi.acRayBudget = static_cast<uint32_t>(budgetK) * 1000u;
+                            ImGui::SameLine(); AddQuestionMark("The frame's probe rays. New probes (scrolled in, or never traced) get all their rays first; the rest is spread evenly, each probe a slice of its rays in turn (the slice's size the largest power of two that lets every probe take one a frame). 0: no budget, every probe Rays / Probe / Frame every frame.");
                             ImGui::SliderFloat("Blend Threshold", &config.ddgi.acRpfBlendThreshold, 0.f, 0.05f, "%.3f");
                             if (ImGui::IsItemDeactivatedAfterEdit()) config.ddgi.rebuild = true;
                             ImGui::SameLine(); AddQuestionMark("A probe is blended when a traced ray's radiance changed by more than this (or its distance by 5% of the probe spacing). 0: blended every Blend Every frames. Recreates the volumes.");
@@ -905,6 +910,16 @@ namespace Graphics
                         ImGui::SameLine(); AddQuestionMark("Enable or disable shader execution reordering (RTX 4000 series)");
                     }
 
+
+                    if (ImGui::Checkbox("Min/Max Depth Upscale", &config.ddgi.gatherBlock)) config.ddgi.reload = true;
+                    ImGui::SameLine(); AddQuestionMark("On: the indirect light is gathered once per 4x4 block (its nearest or farthest surface) and upscaled by matching depths. Off: gathered at every pixel. Works with any DDGI setup.");
+                    if (config.ddgi.gatherBlock)
+                    {
+                        int blockIndex = config.ddgi.gatherBlockSize <= 2 ? 0 : (config.ddgi.gatherBlockSize >= 8 ? 2 : 1);
+                        const char* blockSizes[] = { "2x2", "4x4", "8x8" };
+                        if (ImGui::Combo("Upscale Block", &blockIndex, blockSizes, 3)) { config.ddgi.gatherBlockSize = 2u << blockIndex; config.ddgi.reload = true; }
+                        ImGui::SameLine(); AddQuestionMark("Pixels per gathered sample: 2x2 gathers a quarter of the pixels, 4x4 a sixteenth, 8x8 a sixty-fourth (plus the edge pixels no block matches).");
+                    }
 
                     ImGui::Checkbox("Show Indirect Lighting", &config.ddgi.showIndirect);
                     ImGui::SameLine(); AddQuestionMark("Show only the indirect lighting contribution. Press '2' on the keyboard for a shortcut.");

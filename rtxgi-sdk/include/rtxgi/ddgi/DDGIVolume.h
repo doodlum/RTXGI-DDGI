@@ -147,7 +147,6 @@ namespace rtxgi
         // Blend a probe's history without a bias to dark: in linear space, the irradiance encoding gamma only for storage
         // (a long average of encoded values settles darker: Jensen's inequality), and the large change, brightness clamp
         // and smallest step rules applied either way (the original applies them only one way, each favouring dark)
-        bool            probeBlendingUnbiased = false;
 
         // Probe relocation moves probes to more useful positions
         bool            probeRelocationEnabled = false;

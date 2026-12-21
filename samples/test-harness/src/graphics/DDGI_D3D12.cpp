@@ -112,6 +112,19 @@ namespace Graphics
                     TextureDesc hitDesc = { rayWidth, rayHeight, raySlices, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
                     CHECK(CreateTexture(d3d, hitDesc, &ps.hitCache[i]), "create DDGIVolume ray hit cache texture array!", log);
                 }
+                // The incremental blend (ProbeBlendingCS.hlsl, RTXGI_DDGI_BLEND_INCREMENTAL): the rays' values before their
+                // trace, and the irradiance and distance texels' sums over the probe's rays
+                UINT irrWidth, irrHeight, irrSlices, disWidth, disHeight, disSlices;
+                GetDDGIVolumeTextureDimensions(volumeDesc, EDDGIVolumeTextureType::Irradiance, irrWidth, irrHeight, irrSlices);
+                GetDDGIVolumeTextureDimensions(volumeDesc, EDDGIVolumeTextureType::Distance, disWidth, disHeight, disSlices);
+                {
+                    TextureDesc prevDesc = { rayWidth, rayHeight, raySlices, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+                    CHECK(CreateTexture(d3d, prevDesc, &ps.blendPrev), "create DDGIVolume blend previous rays texture array!", log);
+                    TextureDesc irrDesc = { irrWidth, irrHeight, irrSlices, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+                    CHECK(CreateTexture(d3d, irrDesc, &ps.blendSum[0]), "create DDGIVolume irradiance blend sums texture array!", log);
+                    TextureDesc disDesc = { disWidth, disHeight, disSlices, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+                    CHECK(CreateTexture(d3d, disDesc, &ps.blendSum[1]), "create DDGIVolume distance blend sums texture array!", log);
+                }
 
                 D3D12_RESOURCE_DESC texDesc = {};
                 texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -148,6 +161,14 @@ namespace Graphics
                     handle.ptr += entrySize;
                     d3d.device->CreateUnorderedAccessView(ps.hitCache[i], nullptr, &uavDesc, handle);
                 }
+                handle.ptr += entrySize;
+                d3d.device->CreateUnorderedAccessView(ps.blendPrev, nullptr, &uavDesc, handle);
+                handle.ptr += entrySize;
+                uavDesc.Texture2DArray.ArraySize = irrSlices;
+                d3d.device->CreateUnorderedAccessView(ps.blendSum[0], nullptr, &uavDesc, handle);
+                handle.ptr += entrySize;
+                uavDesc.Texture2DArray.ArraySize = disSlices;
+                d3d.device->CreateUnorderedAccessView(ps.blendSum[1], nullptr, &uavDesc, handle);
 
                 const size_t numProbes = static_cast<size_t>(volumeDesc.probeCounts.x) * volumeDesc.probeCounts.y * volumeDesc.probeCounts.z;
                 ps.generation.assign(numProbes, 0);
@@ -155,6 +176,9 @@ namespace Graphics
                 ps.pending.assign(numProbes, 0);
                 ps.mode.assign(numProbes, PROBE_SKIP);
                 ps.lastUpdate.assign(numProbes, 0);
+                ps.rpfTraces.assign(numProbes, 0);
+                ps.rpfSlice.assign(numProbes, 0);
+                ps.rpfCycle.assign(numProbes, 0);
                 ps.queue.clear();
                 ps.started = false;
             #ifdef GFX_NAME_OBJECTS
@@ -174,6 +198,9 @@ namespace Graphics
                 SAFE_RELEASE(ps.schedule);
                 SAFE_RELEASE(ps.hitCache[0]);
                 SAFE_RELEASE(ps.hitCache[1]);
+                SAFE_RELEASE(ps.blendPrev);
+                SAFE_RELEASE(ps.blendSum[0]);
+                SAFE_RELEASE(ps.blendSum[1]);
                 ps = Resources::ProbeSchedule();
             }
 
@@ -207,10 +234,26 @@ namespace Graphics
                 return on;
             }
 
+            // RTXGI_BLEND_FULL=1: rays per frame blended as the original, every ray into every texel (ProbeBlendingCS.hlsl's
+            // RTXGI_DDGI_BLEND_INCREMENTAL off); else a probe's texels keep their sums over its rays, and only its traced rays'
+            // changes are added
+            static bool BlendIncremental()
+            {
+                static const bool on = !getenv("RTXGI_BLEND_FULL") || atoi(getenv("RTXGI_BLEND_FULL")) == 0;
+                return on;
+            }
+
+            // (config.ddgi.gatherBlock, the UI's Min/Max Depth Upscale; RTXGI_GATHER_BLOCK at launch)
+            static bool g_gatherBlock = true;
+            static uint32_t g_gatherBlockSize = 4;  // (2, 4 or 8)
+            static uint32_t GatherBlockSize(const Configs::Config& config)
+            {
+                const uint32_t s = config.ddgi.gatherBlockSize;
+                return s <= 2u ? 2u : (s >= 8u ? 8u : 4u);
+            }
             static bool GatherBlock()
             {
-                static const bool on = !getenv("RTXGI_GATHER_BLOCK") || atoi(getenv("RTXGI_GATHER_BLOCK")) != 0;
-                return on;
+                return g_gatherBlock;
             }
 
             // A probe's index (as the shaders' DDGIGetProbeIndex, Y-up: x, then z, then y planes) from its coordinates
@@ -269,8 +312,67 @@ namespace Graphics
                 // picks the slice), the rest kept from earlier frames; a new probe traced in full once
                 const bool rpf = config.ddgi.acRaysPerFrame > 0;
                 resources.acRpfFrame = frame;
-                if (rpf)
+                // (ddgi.ac.rayBudget: the frame's rays. A probe's slice is k rays, k the largest power of two that lets every
+                // probe trace one a frame; new probes, finest cascade first, all their rays first, as many as the budget
+                // takes (the rest wait, still new); then the probes in turn, a slice each, as far as the budget goes. A
+                // probe's slices go in its own order (rpfTraces), so one that waits a frame takes up where it was.)
+                if (rpf && config.ddgi.acRayBudget > 0)
                 {
+                    const uint32_t numRays = static_cast<uint32_t>(static_cast<DDGIVolume*>(resources.volumes[0])->GetDesc().probeNumRays);
+                    uint32_t k = 1;
+                    while (k * 2u <= numRays && static_cast<uint64_t>(k) * 2u * totalProbes <= config.ddgi.acRayBudget) k *= 2u;
+                    const uint32_t stride = (std::max)(numRays / k, 1u);
+                    // (a new k: the probes' slices are others, their rays' turns too: every probe new)
+                    if (k != resources.acRpfK)
+                    {
+                        for (UINT v = 0; v < numVolumes; v++) std::fill(resources.probeSchedules[v].cached.begin(), resources.probeSchedules[v].cached.end(), static_cast<uint8_t>(0));
+                        resources.acRpfK = k;
+                    }
+                    uint64_t left = config.ddgi.acRayBudget;
+                    for (UINT v = 0; v < numVolumes; v++)
+                    {
+                        Resources::ProbeSchedule& ps = resources.probeSchedules[v];
+                        ps.queue.clear();
+                        for (uint32_t p = 0; p < ps.mode.size(); p++)
+                        {
+                            const bool fresh = ps.pending[p] > 0 || !ps.cached[p];
+                            if (!fresh) continue;
+                            // (at least one a frame, whatever the budget)
+                            if (left < numRays && counts[0] > 0) continue;
+                            left = left > numRays ? left - numRays : 0u;
+                            ps.mode[p] = PROBE_NEW;
+                            ps.history[p] = 0.f;
+                            ps.pending[p] = 0;
+                            const uint32_t cycle = ps.rpfTraces[p] / stride + 1u;
+                            ps.rpfSlice[p] = stride - 1u;
+                            ps.rpfCycle[p] = cycle;
+                            ps.rpfTraces[p] = (cycle + 1u) * stride;
+                            counts[0]++;
+                        }
+                    }
+                    const uint64_t quota = left / k;
+                    for (uint64_t visited = 0; visited < totalProbes && counts[1] < quota; visited++)
+                    {
+                        uint64_t c = resources.acRpfCursor++ % totalProbes;
+                        UINT v = 0;
+                        while (c >= resources.probeSchedules[v].mode.size()) { c -= resources.probeSchedules[v].mode.size(); v++; }
+                        Resources::ProbeSchedule& ps = resources.probeSchedules[v];
+                        const uint32_t p = static_cast<uint32_t>(c);
+                        if (ps.mode[p] != PROBE_SKIP || ps.pending[p] > 0 || !ps.cached[p]) continue;
+                        ps.mode[p] = PROBE_TRACE;
+                        ps.history[p] = -1.f;
+                        ps.rpfSlice[p] = ps.rpfTraces[p] % stride;
+                        ps.rpfCycle[p] = ps.rpfTraces[p] / stride;
+                        ps.rpfTraces[p]++;
+                        counts[1]++;
+                    }
+                    // (all traced: the cursor where it was, the round robin's order kept)
+                    if (counts[1] >= totalProbes - counts[0]) resources.acRpfCursor -= totalProbes;
+                }
+                else if (rpf)
+                {
+                    resources.acRpfK = (std::min)(config.ddgi.acRaysPerFrame, 256u);
+                    const uint32_t stride = (std::max)(256u / (std::max)(resources.acRpfK, 1u), 1u);
                     for (UINT v = 0; v < numVolumes; v++)
                     {
                         Resources::ProbeSchedule& ps = resources.probeSchedules[v];
@@ -278,13 +380,16 @@ namespace Graphics
                         {
                             const bool fresh = ps.pending[p] > 0 || !ps.cached[p];
                             // (full blend: a probe blended every rpfBlendEvery frames, in turn; traced every frame)
-                            const uint32_t every = config.ddgi.acRpfSliceBlend ? 1u : (std::max)(config.ddgi.acRpfBlendEvery, 1u);
+                            const uint32_t every = (std::max)(config.ddgi.acRpfBlendEvery, 1u);
                             // (rpfBlendThreshold: trace only, the trace marks it blended when a ray changed: ProbeTraceRGS.hlsl's RayGen)
-                            const bool changeDriven = !config.ddgi.acRpfSliceBlend && config.ddgi.acRpfBlendThreshold > 0.f;
+                            const bool changeDriven = config.ddgi.acRpfBlendThreshold > 0.f && !BlendIncremental();  // (incremental: every probe blends every frame)
                             ps.mode[p] = fresh ? PROBE_NEW : ((!changeDriven && ((p + frame) % every) == 0) ? PROBE_TRACE : PROBE_TRACE_ONLY);
-                            ps.history[p] = fresh ? 0.f : (config.ddgi.acRpfSliceBlend ? config.ddgi.acRpfWindow : config.ddgi.acRpfHysteresis);
+                            ps.history[p] = fresh ? 0.f : -1.f;  // (unused by the blend: the volume's hysteresis, as the original)
                             ps.pending[p] = 0;
                             counts[fresh ? 0 : 1]++;
+                            // (every probe every frame: its slice the frame's, a new one every slice)
+                            ps.rpfSlice[p] = static_cast<uint32_t>(frame % stride);
+                            ps.rpfCycle[p] = static_cast<uint32_t>(frame / stride);
                         }
                         ps.queue.clear();
                     }
@@ -415,7 +520,7 @@ namespace Graphics
                     const rtxgi::int3 pc = volume->GetProbeCounts();
                     UINT8* slot = ps.uploadPtr + ps.uploadSlotBytes * d3d.frameIndex;
                     const uint32_t rpfRays = static_cast<uint32_t>(volume->GetDesc().probeNumRays);
-                    const uint32_t rpfK = rpf ? (std::min)(config.ddgi.acRaysPerFrame, rpfRays) : 1u;
+                    const uint32_t rpfK = rpf ? (std::min)(resources.acRpfK, rpfRays) : 1u;
                     const uint32_t rpfStride = (std::max)(rpfRays / rpfK, 1u);
                     for (uint32_t p = 0; p < ps.mode.size(); p++)
                     {
@@ -438,9 +543,26 @@ namespace Graphics
                         if (rpf)
                         {
                             texel[1] = 0xFFFFFFFFu;  // (the trace: the probe's fixed rays, no rotation)
-                            // (the blend: this frame's slice only, k in bits 0-8, the stride 9-17, the slice 18-26, bit 31; a new
-                            // probe all its rays, traced in full)
-                            if (mode == PROBE_TRACE && config.ddgi.acRpfSliceBlend) texel[2] = 0x80000000u | rpfK | (rpfStride << 9) | (static_cast<uint32_t>(frame % rpfStride) << 18);
+                            // (the incremental blend: w 1, the probe's texels summed over all its rays again: a new probe, and
+                            // each probe once every 512 frames, in turn, against the running sums' rounding)
+                            float full = (mode == PROBE_NEW || ((p + frame) % 512u) == 0u) ? 1.f : 0.f;
+                            // (and z, bit 31: the rays traced this frame, k in bits 0-8, the stride 9-17, the slice 18-26: ray
+                            // j * stride + slice; bit 27, lines: k lines l = j * stride + slice, rays l and l + 128)
+                            if (rpfK && rpfK < rpfRays)
+                            {
+                                const bool lines = SWLines() && rpfRays == 256u;
+                                const uint32_t k = lines ? (std::max)(rpfK / 2u, 1u) : rpfK;
+                                const uint32_t stride = lines ? (std::max)(128u / k, 1u) : rpfStride;
+                                const uint32_t slice = lines ? static_cast<uint32_t>(frame % stride) : ps.rpfSlice[p];
+                                texel[2] = 0x80000000u | (lines ? 0x08000000u : 0u) | k | (stride << 9) | (slice << 18);
+                                // (bit 28: the volume scrolled in the last two cycles: its inactive probes trace their slice too,
+                                // ProbeTraceRGS.hlsl; still, they keep only their fixed rays)
+                                if (ps.lastScroll != ~0ull && frame - ps.lastScroll < 2ull * stride) texel[2] |= 0x10000000u;
+                                // (w, above its first bit: the frame's cycle, frame / stride: each ray turned again at its trace,
+                                // ProbeRayCommon.hlsl's DDGIGetCycleRayRotation; exact in a float to 2^24)
+                                full += 2.f * static_cast<float>((lines ? static_cast<uint32_t>(frame / stride) : ps.rpfCycle[p]) & 0x3FFFFFu);
+                            }
+                            memcpy(&texel[3], &full, 4);
                         }
                     }
                     ps.copy = true;
@@ -463,6 +585,7 @@ namespace Graphics
                     const rtxgi::int3 pc = volume->GetProbeCounts();
                     const rtxgi::int3 old = ps.gridBase;
                     ps.gridBase = base;
+                    ps.lastScroll = frame;
                     for (int y = 0; y < pc.y; y++)
                     for (int z = 0; z < pc.z; z++)
                     for (int x = 0; x < pc.x; x++)
@@ -929,7 +1052,6 @@ namespace Graphics
                 volumeDesc.probeNumDistanceTexels = config.probeNumDistanceTexels;
                 volumeDesc.probeNumDistanceInteriorTexels = (config.probeNumDistanceTexels - 2);
                 volumeDesc.probeHysteresis = config.probeHysteresis;
-                volumeDesc.probeBlendingUnbiased = config.unbiasedBlend;
                 volumeDesc.probeNormalBias = config.probeNormalBias;
                 volumeDesc.probeViewBias = config.probeViewBias;
                 volumeDesc.probeMaxRayDistance = config.probeMaxRayDistance;
@@ -1262,7 +1384,7 @@ namespace Graphics
 
                 // Create the output (R16G16B16A16_FLOAT) texture resource
                 // (RTXGI_GATHER_BLOCK: the blocks' irradiance in rows below the image, IndirectCS.hlsl)
-                const uint32_t outputHeight = static_cast<uint32_t>(d3d.height) + (GatherBlock() ? static_cast<uint32_t>(DivRoundUp(d3d.height, 4)) : 0u);
+                const uint32_t outputHeight = static_cast<uint32_t>(d3d.height) + (GatherBlock() ? static_cast<uint32_t>(DivRoundUp(d3d.height, g_gatherBlockSize)) : 0u);
                 TextureDesc desc = { static_cast<uint32_t>(d3d.width), outputHeight, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
                 CHECK(CreateTexture(d3d, desc, &resources.output), "create DDGI output texture resource!\n", log);
             #ifdef GFX_NAME_OBJECTS
@@ -1361,7 +1483,10 @@ namespace Graphics
                         Shaders::AddDefine(program, L"THGP_DIM_Y", L"4");
                         Shaders::AddDefine(program, L"GATHER_SPARSE", GatherBlock() ? L"0" : sparse);
                         Shaders::AddDefine(program, L"GATHER_BLOCK", blockPass);
+                        Shaders::AddDefine(program, L"GATHER_BLOCK_SIZE", std::to_wstring(g_gatherBlockSize));
                         if (const char* e = getenv("RTXGI_GATHER_TEST")) Shaders::AddDefine(program, L"GATHER_TEST", std::to_wstring(atoi(e)));
+                        // (RTXGI_NO_VIS=1: no Chebyshev visibility weight in the gather, testing)
+                        if (const char* e = getenv("RTXGI_NO_VIS")) if (atoi(e) != 0) Shaders::AddDefine(program, L"RTXGI_DDGI_VISIBILITY_TEST", L"0");
                     };
                     setup(resources.indirectCS, GatherSparse() ? L"1" : L"0", GatherBlock() ? L"1" : L"0");
                     CHECK(Shaders::Compile(d3d.shaderCompiler, resources.indirectCS), "compile indirect lighting compute shader!\n", log);
@@ -1400,7 +1525,7 @@ namespace Graphics
                         { L"RTXGI_DDGI_USE_SHADER_CONFIG_FILE", L"0" }, { L"RTXGI_DDGI_RESOURCE_MANAGEMENT", L"0" }, { L"RTXGI_DDGI_DEBUG_PROBE_INDEXING", L"0" },
                         { L"RTXGI_DDGI_DEBUG_OCTAHEDRAL_INDEXING", L"0" }, { L"RTXGI_DDGI_DEBUG_BORDER_COPY_INDEXING", L"0" }, { L"RTXGI_PUSH_CONSTS_TYPE", L"1" }, { L"RTXGI_BINDLESS_TYPE", L"0" } };
                     auto blend = fixed;
-                    blend.insert(blend.end(), { { L"RTXGI_DDGI_BLEND_RAYS_PER_PROBE", L"256" }, { L"RTXGI_DDGI_BLEND_SHARED_MEMORY", L"1" }, { L"RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY", L"0" }, { L"RTXGI_DDGI_BLEND_UNBIASED", L"1" } });
+                    blend.insert(blend.end(), { { L"RTXGI_DDGI_BLEND_RAYS_PER_PROBE", L"256" }, { L"RTXGI_DDGI_BLEND_SHARED_MEMORY", L"1" }, { L"RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY", L"0" } });
                     auto irradiance = blend, distance = blend;
                     irradiance.insert(irradiance.end(), { { L"RTXGI_DDGI_BLEND_RADIANCE", L"1" }, { L"RTXGI_DDGI_PROBE_NUM_TEXELS", L"8" }, { L"RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS", L"6" } });
                     distance.insert(distance.end(), { { L"RTXGI_DDGI_BLEND_RADIANCE", L"0" }, { L"RTXGI_DDGI_PROBE_NUM_TEXELS", L"16" }, { L"RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS", L"14" } });
@@ -1457,6 +1582,8 @@ namespace Graphics
                     const char* persistentEnv = getenv("RTXGI_SW_PERSISTENT");
                     d3dResources.swPersistent = (!persistentEnv || atoi(persistentEnv) != 0) && !d3dResources.swRayStats;
                     if (d3dResources.swPersistent) defines.push_back({ L"SW_PERSISTENT", L"1" });
+                    if (const char* e = getenv("RTXGI_RPF_TRACE_INACTIVE")) defines.push_back({ L"RPF_TRACE_INACTIVE", std::to_wstring(atoi(e)) });  // (testing)
+                    if (const char* e = getenv("RTXGI_CYCLE_ROT")) defines.push_back({ L"RTXGI_DDGI_CYCLE_RAY_ROTATION", std::to_wstring(atoi(e)) });  // (testing)
                     // The voxel clipmap (prototype): the static scene's voxels, the moving instances' triangles
                     // (RTXGI_SW_VOXEL_OFFSET=<voxels>: a hit's shading point off the surface; RTXGI_SW_VOXEL_OWN=0: every ray from the finest level)
                     if (d3d.softwareVoxels)
@@ -1871,6 +1998,9 @@ namespace Graphics
                     // the threads take only those probes' rays, not every probe's (a skipped one's read and dropped)
                     const UINT64 listBytes = 8ull * 65536ull * 4ull;
                     resources.probeListCount.assign(resources.selectedVolumes.size(), 0u);
+                    // (the lists share the buffer: a volume's room, 65536 entries each of 8, or all of it for one; a probe
+                    // that starts again wants every slice, 32 entries at 8 rays a frame)
+                    const uint32_t listCap = static_cast<uint32_t>(8u * 65536u / (std::max)(static_cast<size_t>(1), (std::min)(resources.selectedVolumes.size(), static_cast<size_t>(8))));
                     if (probeList && !d3dResources.swProbeListUpload)
                     {
                         BufferDesc up = { (bytes + listBytes) * MAX_FRAMES_IN_FLIGHT, 0, EHeapType::UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE };
@@ -1893,7 +2023,7 @@ namespace Graphics
                             const rtxgi::int3 pc = volume->GetProbeCounts();
                             const rtxgi::int3 o = volume->GetDesc().movementType != EDDGIVolumeMovementType::Default ? volume->GetScrollOffsets() : rtxgi::int3{ 0, 0, 0 };
                             const uint32_t ppp = static_cast<uint32_t>(pc.x * pc.z), n = static_cast<uint32_t>(pc.x * pc.y * pc.z);
-                            uint32_t* dst = list + v * 65536u;
+                            uint32_t* dst = list + v * listCap;
                             uint32_t count = 0;
                             // (ddgi.ac.raysPerFrame k: an entry is k rays, ray j * stride + slice; this frame's slice for
                             // every probe, all slices for a new one)
@@ -1923,16 +2053,16 @@ namespace Graphics
                                     if (l >= 128u) continue;
                                     frameLine[l] = 1;
                                     const int* dd = c_DDGILatticeLine256[l];
-                                    for (int y = 0; y < pc.y; y++) for (int z = 0; z < pc.z; z++) for (int x = 0; x < pc.x && count < 65536u; x++)
+                                    for (int y = 0; y < pc.y; y++) for (int z = 0; z < pc.z; z++) for (int x = 0; x < pc.x && count < listCap; x++)
                                         if (!inside(x - dd[0], y - dd[1], z - dd[2])) dst[count++] = entryOf(l, x, y, z);
                                 }
                                 std::unordered_set<uint32_t> seen;
-                                for (uint32_t L = 0; L < n && count < 65536u; L++)
+                                for (uint32_t L = 0; L < n && count < listCap; L++)
                                 {
                                     const int x = static_cast<int>(L % pc.x), z = static_cast<int>((L / pc.x) % pc.z), y = static_cast<int>(L / ppp);
                                     const uint32_t s = ScheduleProbeIndex(((x + o.x) % pc.x + pc.x) % pc.x, ((y + o.y) % pc.y + pc.y) % pc.y, ((z + o.z) % pc.z + pc.z) % pc.z, pc);
                                     if (s >= ps.mode.size() || ps.mode[s] != PROBE_NEW) continue;
-                                    for (uint32_t l = 0; l < 128u && count < 65536u; l++)
+                                    for (uint32_t l = 0; l < 128u && count < listCap; l++)
                                     {
                                         if (frameLine[l]) continue;
                                         const uint32_t e = entryOf(l, x, y, z);
@@ -1941,19 +2071,19 @@ namespace Graphics
                                 }
                             }
                             else
-                            for (uint32_t L = 0; L < n && count < 65536u; L++)
+                            for (uint32_t L = 0; L < n && count < listCap; L++)
                             {
                                 // (the launch's probe L, at its scrolled place in storage, as the trace finds it)
                                 const int x = static_cast<int>(L % pc.x), z = static_cast<int>((L / pc.x) % pc.z), y = static_cast<int>(L / ppp);
                                 const uint32_t s = ScheduleProbeIndex(((x + o.x) % pc.x + pc.x) % pc.x, ((y + o.y) % pc.y + pc.y) % pc.y, ((z + o.z) % pc.z + pc.z) % pc.z, pc);
                                 if (s >= ps.mode.size() || ps.mode[s] == PROBE_SKIP) continue;
                                 const uint32_t e = (L % ppp) | ((L / ppp) << 16);
-                                if (k && ps.mode[s] == PROBE_NEW) { for (uint32_t c = 0; c < stride && count < 65536u; c++) dst[count++] = e | (c << 24); }
-                                else dst[count++] = e | (slice << 24);
+                                if (k && ps.mode[s] == PROBE_NEW) { for (uint32_t c = 0; c < stride && count < listCap; c++) dst[count++] = e | (c << 24); }
+                                else dst[count++] = e | ((k ? ps.rpfSlice[s] : slice) << 24);
                             }
                             const UINT slot = (v * 8u) % SW_PERSISTENT_SLOTS;
                             uint32_t* header = reinterpret_cast<uint32_t*>(image + slot * 256u);
-                            header[1] = static_cast<uint32_t>(bytes + v * 65536u * 4u - slot * 256u);
+                            header[1] = static_cast<uint32_t>(bytes + v * listCap * 4u - slot * 256u);
                             header[2] = count;
                             header[3] = (k && SWLines() && numRays == 256u) ? 3u : probeList;  // (3: lines)
                             header[4] = k;
@@ -1993,7 +2123,7 @@ namespace Graphics
                         cmd->CopyBufferRegion(d3dResources.swPersistentCounter, 0, d3dResources.swProbeListUpload, src, bytes);
                         for (UINT v = 0; v < static_cast<UINT>(resources.probeListCount.size()); v++)
                         {
-                            const UINT64 at = bytes + v * 65536ull * 4ull;
+                            const UINT64 at = bytes + static_cast<UINT64>(v) * listCap * 4ull;
                             if (resources.probeListCount[v] == 0) continue;
                             cmd->CopyBufferRegion(d3dResources.swPersistentCounter, at, d3dResources.swProbeListUpload, src + at, resources.probeListCount[v] * 4ull);
                         }
@@ -2439,11 +2569,11 @@ namespace Graphics
                 // Dispatch threads
                 if (GatherBlock() && resources.indirectFillPSO[0])
                 {
-                    // (RTXGI_GATHER_BLOCK: a thread a 4 x 4 block, then a thread a pixel: IndirectCS.hlsl)
+                    // (RTXGI_GATHER_BLOCK: a thread a block (g_gatherBlockSize a side), then a thread a pixel: IndirectCS.hlsl)
                     D3D12_RESOURCE_BARRIER uav = {};
                     uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                     uav.UAV.pResource = resources.output;
-                    d3d.cmdList[d3d.frameIndex]->Dispatch(DivRoundUp(DivRoundUp(d3d.width, 4), 8), DivRoundUp(DivRoundUp(d3d.height, 4), 8), 1);
+                    d3d.cmdList[d3d.frameIndex]->Dispatch(DivRoundUp(d3d.width, 8 * g_gatherBlockSize), DivRoundUp(d3d.height, 8 * g_gatherBlockSize), 1);  // (pass 1: 8 x 8 blocks a group, 2 x 2 too: a thread a block there)
                     d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &uav);
                     d3d.cmdList[d3d.frameIndex]->SetPipelineState(resources.indirectFillPSO[0]);
                     d3d.cmdList[d3d.frameIndex]->Dispatch(DivRoundUp(d3d.width, 16), DivRoundUp(d3d.height, 16), 1);
@@ -2508,9 +2638,11 @@ namespace Graphics
 
                 UINT numVolumes = static_cast<UINT>(config.ddgi.volumes.size());
                 resources.cascades = (Configs::ActiveDDGICascades(config) > 0);
+                g_gatherBlock = config.ddgi.gatherBlock;
+                g_gatherBlockSize = GatherBlockSize(config);
 
                 if (!CreateTextures(d3d, d3dResources, resources, log)) return false;
-                resources.rpfChangeThreshold = (config.ddgi.acRaysPerFrame > 0 && !config.ddgi.acRpfSliceBlend) ? config.ddgi.acRpfBlendThreshold : 0.f;
+                resources.rpfChangeThreshold = (config.ddgi.acRaysPerFrame > 0 && !BlendIncremental()) ? config.ddgi.acRpfBlendThreshold : 0.f;
                 if (!LoadAndCompileShaders(d3d, resources, numVolumes, log)) return false;
                 if (!CreatePSOs(d3d, d3dResources, resources, log)) return false;
                 if (!CreateShaderTable(d3d, d3dResources, resources, log)) return false;
@@ -2555,7 +2687,15 @@ namespace Graphics
             {
                 log << "Reloading DDGI shaders...";
                 Graphics::DDGI::ProbeRayMode() = config.ddgi.acRayMode;
-                resources.rpfChangeThreshold = (config.ddgi.acRaysPerFrame > 0 && !config.ddgi.acRpfSliceBlend) ? config.ddgi.acRpfBlendThreshold : 0.f;
+                // (the upscale switched: the output's rows for the blocks come or go)
+                if (g_gatherBlock != config.ddgi.gatherBlock || g_gatherBlockSize != GatherBlockSize(config))
+                {
+                    g_gatherBlock = config.ddgi.gatherBlock;
+                    g_gatherBlockSize = GatherBlockSize(config);
+                    Graphics::WaitForGPU(d3d);
+                    if (!CreateTextures(d3d, d3dResources, resources, log)) return false;
+                }
+                resources.rpfChangeThreshold = (config.ddgi.acRaysPerFrame > 0 && !BlendIncremental()) ? config.ddgi.acRpfBlendThreshold : 0.f;
                 if (!LoadAndCompileShaders(d3d, resources, static_cast<UINT>(config.ddgi.volumes.size()), log)) return false;
                 if (!CreatePSOs(d3d, d3dResources, resources, log)) return false;
                 if (!UpdateShaderTable(d3d, d3dResources, resources, log)) return false;
@@ -2716,6 +2856,8 @@ namespace Graphics
                         resources.worldChanges++;
                     }
                     if (acOn) ScheduleProbes(d3d, resources, config);
+                    // (rays per frame: k from the ray budget, ScheduleProbes)
+                    if (acOn && config.ddgi.acRaysPerFrame > 0) resources.acRaysPerFrame = resources.acRpfK;
                     else { memset(resources.acCounts, 0, sizeof(resources.acCounts)); resources.acDynamic = 0; }
                     resources.frameBounds = config.ddgi.movingBounds;
                     static const char* insideEnv = getenv("RTXGI_PROBE_INSIDE");
@@ -2909,9 +3051,21 @@ namespace Graphics
                     d3dResources.swClusterJumped = false;
 
                     // Trace rays from DDGI probes to sample the environment
+                    // (UAV barriers on every resource around it: the incremental blend's previous ray values, written by
+                    // the trace and cleared by the last frame's blend)
+                    {
+                        D3D12_RESOURCE_BARRIER uav = {};
+                        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &uav);
+                    }
                     GPU_TIMESTAMP_BEGIN(resources.rtStat->GetGPUQueryBeginIndex());
                     RayTraceVolumes(d3d, d3dResources, resources);
                     GPU_TIMESTAMP_END(resources.rtStat->GetGPUQueryEndIndex());
+                    {
+                        D3D12_RESOURCE_BARRIER uav = {};
+                        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &uav);
+                    }
 
                     // Update volume probes
                     if (!resources.srcActive) { GPU_TIMESTAMP_BEGIN(resources.blendStat->GetGPUQueryBeginIndex()); }

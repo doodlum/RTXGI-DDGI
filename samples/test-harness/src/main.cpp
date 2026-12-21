@@ -145,6 +145,8 @@ int Run(const std::vector<std::string>& arguments)
     log << "done.\n";
     // RTXGI_SHOW_INDIRECT=1 (testing): only the indirect light shown, as the UI's "Show Indirect Lighting", so images
     // of the two paths compare the probes' light without the screen's own direct light and shadows
+    if (const char* gatherBlock = std::getenv("RTXGI_GATHER_BLOCK")) config.ddgi.gatherBlock = std::atoi(gatherBlock) != 0;
+    if (const char* blockSize = std::getenv("RTXGI_GATHER_BLOCK_SIZE")) config.ddgi.gatherBlockSize = static_cast<uint32_t>(std::atoi(blockSize));
     if (const char* showIndirect = std::getenv("RTXGI_SHOW_INDIRECT")) config.ddgi.showIndirect = std::atoi(showIndirect) != 0;
     // RTXGI_SHOW_PROBES=1 (testing): the probe visualization on, as the UI's "Probe Visualization"
     if (const char* showProbes = std::getenv("RTXGI_SHOW_PROBES")) config.ddgi.showProbes = std::atoi(showProbes) != 0;
@@ -282,6 +284,18 @@ int Run(const std::vector<std::string>& arguments)
 
         // Reload shaders, recreate PSOs, and update shader tables
         {
+        #if defined(API_D3D12)
+            // The probe rays' geometry switched (BVH or voxels): the ray tracing debug view's shader follows it
+            {
+                static bool lastVoxels = gfx.softwareVoxels;
+                if (lastVoxels != gfx.softwareVoxels)
+                {
+                    lastVoxels = gfx.softwareVoxels;
+                    Graphics::WaitForGPU(gfx);
+                    if (!Graphics::GBuffer::Reload(gfx, gfxResources, gbuffer, log)) { log << "\nMain loop: Graphics::GBuffer::Reload failed" << DeviceRemovedReason(gfx); break; }
+                }
+            }
+        #endif
             if (config.pathTrace.reload)
             {
                 if (!Graphics::PathTracing::Reload(gfx, gfxResources, pt, log)) { log << "\nMain loop: Graphics::PathTracing::Reload failed" << DeviceRemovedReason(gfx); break; }
@@ -310,6 +324,11 @@ int Run(const std::vector<std::string>& arguments)
                 Configs::ExpandDDGICascades(config);
                 if (!Graphics::DDGI::Initialize(gfx, gfxResources, ddgi, config, perf, log)) { log << "\nMain loop: Graphics::DDGI::Initialize failed" << DeviceRemovedReason(gfx); break; }
                 if (!Graphics::DDGI::Visualizations::Initialize(gfx, gfxResources, ddgi, ddgiVis, perf, config, log)) { log << "\nMain loop: Graphics::DDGI::Visualizations::Initialize failed" << DeviceRemovedReason(gfx); break; }
+            #if defined(API_D3D12)
+                // The new volumes' textures hold whatever their memory held: they start as after a jump (cleared, relocation
+                // and classification from the grid, every probe traced in full). At launch the cluster cut going live did this.
+                gfxResources.swClusterJumped = true;
+            #endif
                 config.ddgi.rebuild = false;
                 log << "done.\n" << std::flush;
             }
@@ -464,7 +483,9 @@ int Run(const std::vector<std::string>& arguments)
                 // RTXGI_ANCHOR_SWAY=<frames>: the cascades' anchor sways +-6 m along x over that period, the view still
                 // (for testing how the cascades take scrolling)
                 static const char* sway = std::getenv("RTXGI_ANCHOR_SWAY");
-                if (sway && std::atoi(sway) > 0) config.ddgi.cascadeAnchor.x += 6.f * std::sin(6.2831853f * gfx.frameNumber / std::atoi(sway));
+                static const char* swayStop = std::getenv("RTXGI_ANCHOR_SWAY_STOP");  // (the sway's last frame: it holds there)
+                const uint64_t swayFrame = (swayStop && std::atoi(swayStop) > 0) ? (std::min)(static_cast<uint64_t>(gfx.frameNumber), static_cast<uint64_t>(std::atoi(swayStop))) : static_cast<uint64_t>(gfx.frameNumber);
+                if (sway && std::atoi(sway) > 0) config.ddgi.cascadeAnchor.x += 6.f * std::sin(6.2831853f * swayFrame / std::atoi(sway));
                 // The moving instances, for the probe schedule (the probes around them are traced every frame) and the
                 // volumes' convergence (a volume with one moving in it keeps updating)
                 config.ddgi.movingBounds.clear();
@@ -563,14 +584,24 @@ int Run(const std::vector<std::string>& arguments)
             // RTXGI_TOGGLE_CASCADES=<n>: switch between the DDGI cascades and the configured volumes at frame n (testing)
             static const char* toggle = std::getenv("RTXGI_TOGGLE_CASCADES");
             if (toggle && gfx.frameNumber == static_cast<uint32_t>(std::atoi(toggle))) { config.ddgi.cascadesEnabled = !config.ddgi.cascadesEnabled; config.ddgi.rebuild = true; }
-            // RTXGI_TOGGLE_UNBIASED=<n>: flip unbiased probe blending at frame n, as the UI checkbox does (testing)
-            static const char* toggleUnbiased = std::getenv("RTXGI_TOGGLE_UNBIASED");
-            if (toggleUnbiased && gfx.frameNumber == static_cast<uint32_t>(std::atoi(toggleUnbiased)))
+            // RTXGI_REBUILD_DDGI=<n>: recreate DDGI at frame n, nothing else changed (testing)
+            static const char* rebuildAt = std::getenv("RTXGI_REBUILD_DDGI");
+            if (rebuildAt && gfx.frameNumber == static_cast<uint32_t>(std::atoi(rebuildAt))) config.ddgi.rebuild = true;
+            // RTXGI_TOGGLE_GATHER=<n>: the UI's Min/Max Depth Upscale switched at frame n (testing)
+            static const char* toggleGather = std::getenv("RTXGI_TOGGLE_GATHER");
+            if (toggleGather && gfx.frameNumber == static_cast<uint32_t>(std::atoi(toggleGather))) { config.ddgi.gatherBlock = !config.ddgi.gatherBlock; config.ddgi.reload = true; }
+        #if defined(API_D3D12)
+            // RTXGI_TOGGLE_VOXELS=<n>: switch the software probe rays between the BVH and the voxels at frame n, as the UI's
+            // Probe Ray Geometry combo (testing)
+            static const char* toggleVoxels = std::getenv("RTXGI_TOGGLE_VOXELS");
+            if (toggleVoxels && gfx.frameNumber == static_cast<uint32_t>(std::atoi(toggleVoxels)))
             {
-                for (auto* list : { &config.ddgi.volumes, &config.ddgi.configuredVolumes })
-                    for (Configs::DDGIVolume& v : *list) v.unbiasedBlend = !v.unbiasedBlend;
+                gfx.softwareVoxels = !gfx.softwareVoxels;
+                if (gfx.softwareVoxels) { gfx.softwareProxy = true; gfx.softwareClusters = true; }
+                config.ddgi.acRayMode = 0; // (Fibonacci, turned at each trace: better than Segments on both)
                 config.ddgi.rebuild = true;
             }
+        #endif
             // RTXGI_RT_VIEW=<n>: the ray tracing debug view, as the UI's combo (testing)
             static const char* rtView = std::getenv("RTXGI_RT_VIEW");
             if (rtView && gfx.frameNumber == 2) gfx.rtDebugView = std::atoi(rtView);
@@ -748,6 +779,9 @@ int Run(const std::vector<std::string>& arguments)
             frameWindowMs.clear();
             if (gfx.softwareRT && gfx.instCount) log << ", " << gfx.instCount << " instances (" << gfx.instCulled << " culled), top level " << gfx.instTopMs << " ms, static build " << gfx.instStaticMs << " ms";
             if (config.ddgi.acProbeUpdates) log << ", AC probes: " << ddgi.acCounts[0] << " new, " << ddgi.acCounts[1] << " traced (" << ddgi.acDynamic << " near moving objects), " << ddgi.acCounts[2] << " relit";
+            #if defined(API_D3D12)
+            if (config.ddgi.acProbeUpdates && config.ddgi.acRaysPerFrame > 0) log << ", rays per probe trace " << ddgi.acRpfK << " (budget " << config.ddgi.acRayBudget << ")";
+            #endif
             if (config.ddgi.acProbeUpdates) { log << " (" << ddgi.acNewWindow << " new probe traces since the last line, " << ddgi.worldChanges << " world changes)"; ddgi.acNewWindow = 0; }
             if (ddgi.insideOn && ddgi.insideFrames) { log << ", probes inside moving objects (finest volume): " << (double)ddgi.insideActive / ddgi.insideFrames << " active and " << (double)ddgi.insideInactive / ddgi.insideFrames << " inactive a frame, at most " << ddgi.insideActiveMax << " active; a frame " << (double)ddgi.insideMoved / ddgi.insideFrames << " moved, " << (double)ddgi.insideReversed / ddgi.insideFrames << " moved back, " << (double)ddgi.insideFlipped / ddgi.insideFrames << " changed state"; log << "; all probes: " << (double)ddgi.allInactive / ddgi.insideFrames << " inactive, mean relocation " << ddgi.allOffset / ddgi.insideFrames / 2048.0 << " m"; ddgi.allInactive = 0; ddgi.allOffset = 0.0; ddgi.insideMoved = ddgi.insideReversed = ddgi.insideFlipped = 0; ddgi.insideFrames = ddgi.insideActive = ddgi.insideInactive = 0; ddgi.insideActiveMax = 0; }
             log << std::flush;

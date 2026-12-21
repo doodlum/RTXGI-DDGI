@@ -195,6 +195,48 @@ float4 DDGIGetScheduledRayRotation(uint probeIndex, uint generation)
 }
 
 /**
+ * Rays per frame (generation ~0): a probe's rays keep their directions, a slice traced a frame. Each probe its own
+ * rotation, fixed (RTXGI_DDGI_FIXED_RAY_ROTATION, default 1): with one set of directions for every probe (0, the
+ * identity) the sampling's error is the same in all of them and adds up, the image darker, not averaged away.
+ */
+#ifndef RTXGI_DDGI_FIXED_RAY_ROTATION
+#define RTXGI_DDGI_FIXED_RAY_ROTATION 1
+#endif
+float4 DDGIGetFixedRayRotation(uint probeIndex)
+{
+#if RTXGI_DDGI_FIXED_RAY_ROTATION
+    return DDGIGetScheduledRayRotation(probeIndex, 0x5BD1E995u);
+#else
+    return float4(0.f, 0.f, 0.f, 1.f);
+#endif
+}
+
+/**
+ * Rays per frame, a slice of a probe's rays traced a frame (the schedule texel's z, bit 31: the stride in bits 9-17,
+ * this frame's slice 18-26; w, its bits above the first: the frame's cycle, frame / stride): each ray turned again at
+ * each of its traces (RTXGI_DDGI_CYCLE_RAY_ROTATION, default 1), its rotation from the probe, its slice and the cycle
+ * of its last trace (previous 1: the one before), so its directions vary over time as the original's, and the blend
+ * finds the direction of its value now and of the one it replaced. Fixed (per probe) where the rays are not sliced.
+ */
+#ifndef RTXGI_DDGI_CYCLE_RAY_ROTATION
+#define RTXGI_DDGI_CYCLE_RAY_ROTATION 1
+#endif
+float4 DDGIGetCycleRayRotation(uint probeIndex, uint rayIndex, float4 scheduleTexel, uint previous)
+{
+#if RTXGI_DDGI_CYCLE_RAY_ROTATION
+    const uint rays = asuint(scheduleTexel.z);
+    const uint stride = (rays >> 9) & 511u;
+    if ((rays >> 31) == 0u || ((rays >> 27) & 1u) != 0u || stride == 0u) return DDGIGetFixedRayRotation(probeIndex);
+    const uint current = (rays >> 18) & 511u;
+    const uint cycle = uint(scheduleTexel.w) >> 1;
+    const uint gen = ((rayIndex % stride) <= current ? cycle : cycle - 1u) - previous;
+    return DDGIGetScheduledRayRotation(probeIndex * 512u + (rayIndex % stride), gen ^ 0x5BD1E995u);
+#else
+    return DDGIGetFixedRayRotation(probeIndex);
+#endif
+}
+
+/**
  * Computes a spherically distributed, normalized ray direction for the given ray index in a set of ray samples.
  * Applies the given random probe ray rotation to "non-fixed" ray direction samples.
  */
