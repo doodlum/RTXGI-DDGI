@@ -2181,7 +2181,15 @@ namespace Graphics
          */
         bool CreateDevice(Globals& d3d, Configs::Config& config)
         {
+            // RTXGI_D3D12_DEBUG=1 (any build): the debug layer, its messages to d3d12-debug.txt, and DRED (breadcrumbs and
+            // page fault data, written there when the device is removed: ReportDeviceRemoved)
+            static const bool debugEnv = std::getenv("RTXGI_D3D12_DEBUG") && std::atoi(std::getenv("RTXGI_D3D12_DEBUG")) != 0;
         #if _DEBUG
+            const bool debugLayer = true;
+        #else
+            const bool debugLayer = debugEnv;
+        #endif
+            if (debugLayer)
             {
                 // Enable the D3D12 debug layer.
                 ID3D12Debug* debug = nullptr;
@@ -2190,7 +2198,16 @@ namespace Graphics
                     debug->EnableDebugLayer();
                 }
             }
-        #endif
+            if (debugEnv)
+            {
+                ID3D12DeviceRemovedExtendedDataSettings* dred = nullptr;
+                if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred))))
+                {
+                    dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dred->Release();
+                }
+            }
 
         #if GFX_NVAPI
             NvAPI_Initialize();
@@ -2203,7 +2220,57 @@ namespace Graphics
             if (!CheckTearingSupport(d3d)) return false;
 
             // Create the device
-            return CreateDeviceInternal(d3d, config);
+            if (!CreateDeviceInternal(d3d, config)) return false;
+            if (debugEnv)
+            {
+                // The debug layer's messages (warnings and up) to d3d12-debug.txt, as they happen
+                ID3D12InfoQueue1* queue = nullptr;
+                if (SUCCEEDED(d3d.device->QueryInterface(IID_PPV_ARGS(&queue))))
+                {
+                    DWORD cookie = 0;
+                    queue->RegisterMessageCallback([](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR text, void*)
+                    {
+                        if (severity > D3D12_MESSAGE_SEVERITY_WARNING) return;
+                        static std::ofstream file("d3d12-debug.txt");
+                        static int count = 0;
+                        if (count++ < 2000) file << "[" << static_cast<int>(severity) << " " << static_cast<int>(id) << "] " << text << std::endl;
+                    }, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+                    queue->Release();
+                }
+            }
+            return true;
+        }
+
+        // RTXGI_D3D12_DEBUG: after a device removal, DRED's account of it (the last breadcrumbs of each command list
+        // that had not finished, and the page fault's address and the resources near it) to d3d12-debug.txt
+        void ReportDeviceRemoved(Globals& d3d)
+        {
+            if (!d3d.device) return;
+            std::ofstream file("d3d12-debug.txt", std::ios::app);
+            file << "\nDevice removed, reason 0x" << std::hex << static_cast<unsigned>(d3d.device->GetDeviceRemovedReason()) << std::dec << std::endl;
+            ID3D12DeviceRemovedExtendedData* dred = nullptr;
+            if (FAILED(d3d.device->QueryInterface(IID_PPV_ARGS(&dred)))) { file << "no DRED" << std::endl; return; }
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs = {};
+            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&crumbs)))
+            {
+                for (const D3D12_AUTO_BREADCRUMB_NODE* node = crumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext)
+                {
+                    const UINT done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
+                    if (done >= node->BreadcrumbCount) continue; // finished
+                    file << "Command list " << (node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?") << ": " << done << " of " << node->BreadcrumbCount << " ops done";
+                    for (UINT k = (done > 6 ? done - 6 : 0); k < node->BreadcrumbCount && k < done + 4; k++)
+                        file << (k == done ? "\n  >> " : "\n     ") << static_cast<int>(node->pCommandHistory[k]);
+                    file << std::endl;
+                }
+            }
+            D3D12_DRED_PAGE_FAULT_OUTPUT fault = {};
+            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)))
+            {
+                file << "Page fault at 0x" << std::hex << fault.PageFaultVA << std::dec << std::endl;
+                for (const D3D12_DRED_ALLOCATION_NODE* n = fault.pHeadExistingAllocationNode; n; n = n->pNext) file << "  existing: " << (n->ObjectNameA ? n->ObjectNameA : "?") << std::endl;
+                for (const D3D12_DRED_ALLOCATION_NODE* n = fault.pHeadRecentFreedAllocationNode; n; n = n->pNext) file << "  freed: " << (n->ObjectNameA ? n->ObjectNameA : "?") << std::endl;
+            }
+            dred->Release();
         }
 
         /**
@@ -2587,6 +2654,8 @@ namespace Graphics
             d3d.softwareRT = config.app.softwareRT;
             d3d.softwareProxy = config.app.softwareProxy;
             d3d.softwareClusters = config.app.softwareClusters;
+            d3d.softwareVoxels = config.app.softwareVoxels;
+            if (const char* voxelsEnv = getenv("RTXGI_SW_VOXELS")) d3d.softwareVoxels = atoi(voxelsEnv) != 0;
             d3d.clusterError = config.app.clusterError;
             d3d.clusterInstanceLod = config.app.clusterInstanceLod;
             d3d.instanceCullSize = config.app.instanceCullSize;
@@ -2741,10 +2810,78 @@ namespace Graphics
                 // The frame thread's whole share of the software ray tracing scene, timed (the log's window)
                 const auto start = std::chrono::high_resolution_clock::now();
                 UpdateClusterCells(d3d, resources, scene);
+                const auto cellsDone = std::chrono::high_resolution_clock::now();
                 UpdateSoftwareInstances(d3d, resources, scene);
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
                 resources.swFrameCpuMaxMs = (std::max)(resources.swFrameCpuMaxMs, ms); resources.swFrameCpuSumMs += ms; resources.swFrameCpuCount++;
+                // RTXGI_LOG_SLOW=<ms>: the frames whose share took longer, split by phase (to d3d12-slow.txt)
+                static const double slowMs = getenv("RTXGI_LOG_SLOW") ? atof(getenv("RTXGI_LOG_SLOW")) : 0.0;
+                if (slowMs > 0.0 && ms > slowMs)
+                {
+                    static std::ofstream slow("d3d12-slow.txt");
+                    slow << "frame " << d3d.frameCounter << ": " << ms << " ms; cells " << std::chrono::duration<double, std::milli>(cellsDone - start).count()
+                         << " ms (statics " << resources.swPhaseMs[0] << ", snapshot " << resources.swPhaseMs[1] << ", stale check " << resources.swPhaseMs[2] << "), instances " << ms - std::chrono::duration<double, std::milli>(cellsDone - start).count() << " ms (top level " << d3d.instTopMs
+                         << " ms, static build " << d3d.instStaticMs << " ms, " << d3d.instCount << " instances)\n" << std::flush;
+                }
             }
+            // RTXGI_SW_DUMP=<frame>: that frame's software ray tracing scene (top level, arena nodes and triangles,
+            // baked attributes) and the probe grids around the camera, to swdump/ (tools/cudatrace's input)
+            {
+                static const int dumpFrame = getenv("RTXGI_SW_DUMP") ? atoi(getenv("RTXGI_SW_DUMP")) : -1;
+                static ID3D12Resource* readback[4] = {};
+                static UINT64 sizes[4] = {};
+                static int writeFrame = -1;
+                ID3D12Resource* sources[4] = { resources.swInstTop, resources.swClusterArena[0], resources.swClusterArena[1], resources.swClusterAttr };
+                if (dumpFrame >= 0 && static_cast<int>(d3d.frameCounter) == dumpFrame && sources[0] && sources[1] && sources[2] && sources[3])
+                {
+                    D3D12_RESOURCE_BARRIER barriers[4] = {};
+                    for (int i = 0; i < 4; i++)
+                    {
+                        sizes[i] = sources[i]->GetDesc().Width;
+                        BufferDesc desc = { sizes[i], 0, EHeapType::READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE };
+                        if (!CreateBuffer(d3d, desc, &readback[i])) return;
+                        barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        barriers[i].Transition.pResource = sources[i];
+                        barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_GENERIC_READ;
+                        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    }
+                    d3d.cmdList[d3d.frameIndex]->ResourceBarrier(4, barriers);
+                    for (int i = 0; i < 4; i++) d3d.cmdList[d3d.frameIndex]->CopyBufferRegion(readback[i], 0, sources[i], 0, sizes[i]);
+                    for (int i = 0; i < 4; i++) std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+                    d3d.cmdList[d3d.frameIndex]->ResourceBarrier(4, barriers);
+                    writeFrame = dumpFrame + 2 * MAX_FRAMES_IN_FLIGHT + 2;
+
+                    CreateDirectoryA("swdump", nullptr);
+                    std::ofstream probes("swdump/probes.txt");
+                    const auto& eye = scene.GetActiveCamera().data.position;
+                    probes << "camera " << eye.x << " " << eye.y << " " << eye.z << "\n";
+                    for (const auto& v : config.ddgi.volumes)
+                    {
+                        probes << "volume " << v.origin.x << " " << v.origin.y << " " << v.origin.z << " " << v.probeSpacing.x << " " << v.probeSpacing.y << " " << v.probeSpacing.z << " "
+                               << v.probeCounts.x << " " << v.probeCounts.y << " " << v.probeCounts.z << " " << v.probeNumRays << " " << v.probeMaxRayDistance << " " << (v.infiniteScrollingEnabled ? 1 : 0) << "\n";
+                    }
+                }
+                if (writeFrame >= 0 && static_cast<int>(d3d.frameCounter) == writeFrame)
+                {
+                    const char* names[4] = { "swdump/top.bin", "swdump/nodes.bin", "swdump/tris.bin", "swdump/attr.bin" };
+                    for (int i = 0; i < 4; i++)
+                    {
+                        void* data = nullptr;
+                        D3D12_RANGE range = { 0, static_cast<SIZE_T>(sizes[i]) };
+                        if (SUCCEEDED(readback[i]->Map(0, &range, &data)))
+                        {
+                            std::ofstream out(names[i], std::ios::binary);
+                            out.write(static_cast<const char*>(data), static_cast<std::streamsize>(sizes[i]));
+                            D3D12_RANGE none = { 0, 0 };
+                            readback[i]->Unmap(0, &none);
+                        }
+                        SAFE_RELEASE(readback[i]);
+                    }
+                    writeFrame = -1;
+                }
+            }
+
             resources.constants.app.skyRadiance = { config.scene.skyColor.x * config.scene.skyIntensity, config.scene.skyColor.y  * config.scene.skyIntensity, config.scene.skyColor.z  * config.scene.skyIntensity };
 
             // Update the camera constant buffer

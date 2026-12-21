@@ -164,7 +164,7 @@ void DDGIProbeClassificationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
         int3 scrolledCoords = DDGIGetProbeCoords(probeIndex, volume);
         if (DDGIClearScrolledPlane(scrolledCoords, 0, volume) || DDGIClearScrolledPlane(scrolledCoords, 1, volume) || DDGIClearScrolledPlane(scrolledCoords, 2, volume))
         {
-            DDGI_STORE_PROBE_STATE(DDGIGetProbeTexelCoords(probeIndex, volume), RTXGI_DDGI_PROBE_STATE_ACTIVE);
+            DDGI_STORE_PROBE_STATE(DDGIGetProbeTexelCoords(probeIndex, volume), RTXGI_DDGI_PROBE_STATE_NEW);
             return;
         }
     }
@@ -214,6 +214,15 @@ void DDGIProbeClassificationCS(uint3 DispatchThreadID : SV_DispatchThreadID)
     // Early out: number of backface hits has been exceeded. The probe is probably inside geometry.
     if(((float)backfaceCount / (float)RTXGI_DDGI_NUM_FIXED_RAYS) > volume.probeFixedRayBackfaceThreshold)
     {
+        // Unless the probe was classified active before, traced from outside (2026-12-20): the geometry came to it, so
+        // it is a moving object passing over it (static geometry doesn't), and it comes out again (relocation, which
+        // ran first on these rays, may have pushed it out already). It keeps its state. Its irradiance holds (blending
+        // skips a trace with this many backfaces) and its distances shrink to the object around it, so the surfaces
+        // near weigh it down smoothly. Switched off, it dropped out of their lighting in one frame and back in when it
+        // was out: a probe the moving cube kept pushing blinked off one frame in three, and one it swallowed was off
+        // for 15 frames; with 2 m cascade spacing each was a step over metres of floor. A new probe (reset or scrolled
+        // in, RTXGI_DDGI_PROBE_STATE_NEW) inside geometry goes inactive, as before.
+        if (ProbeDataRead[outputCoords].w == RTXGI_DDGI_PROBE_STATE_ACTIVE) return;
         DDGI_STORE_PROBE_STATE(outputCoords, RTXGI_DDGI_PROBE_STATE_INACTIVE);
         return;
     }
@@ -309,6 +318,6 @@ void DDGIProbeClassificationResetCS(uint3 DispatchThreadID : SV_DispatchThreadID
     // Get the probe's texel coordinates in the Probe Data texture
     uint3 outputCoords = DDGIGetProbeTexelCoords(DispatchThreadID.x, volume);
 
-    // Set all probes to active
-    DDGI_STORE_PROBE_STATE(outputCoords, RTXGI_DDGI_PROBE_STATE_ACTIVE);
+    // Set all probes to active (new: not classified yet)
+    DDGI_STORE_PROBE_STATE(outputCoords, RTXGI_DDGI_PROBE_STATE_NEW);
 }

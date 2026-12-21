@@ -1,4 +1,4 @@
-/*
+﻿/*
 * Copyright (c) 2019-2023, NVIDIA CORPORATION.  All rights reserved.
 *
 * NVIDIA CORPORATION and its licensors retain all intellectual property
@@ -41,86 +41,250 @@
 
 // ---[ Compute Shader ]---
 
-[numthreads(THGP_DIM_X, THGP_DIM_Y, 1)]
-void CS(uint3 DispatchThreadID : SV_DispatchThreadID)
-{
-    float3 color = float3(0.f, 0.f, 0.f);
+#ifndef GATHER_SPARSE
+#define GATHER_SPARSE 0
+#endif
+#ifndef GATHER_TEST
+#define GATHER_TEST 0 // (timing only: 1 no fallback gathers, 2 no gathers at all)
+#endif
 
-    // Get the (bindless) resources
+// The cascades' irradiance at a surface point (finest first, each taking what its weight allows of what finer ones left)
+float3 GatherIrradiance(float3 worldPos, float3 normal)
+{
+#if GATHER_TEST == 2
+    return 0.1f;
+#endif
+    float3 irradiance = 0.f;
+    float cascadeRemaining = 1.f;
+    StructuredBuffer<DDGIVolumeDescGPUPacked> DDGIVolumes = GetDDGIVolumeConstants(GetDDGIVolumeConstantsIndex());
+    StructuredBuffer<DDGIVolumeResourceIndices> DDGIVolumeBindless = GetDDGIVolumeResourceIndices(GetDDGIVolumeResourceIndicesIndex());
+    const float3 cameraDirection = normalize(worldPos - GetCamera().position);
+    for (int volumeIndex = 0; volumeIndex < RTXGI_DDGI_NUM_VOLUMES; volumeIndex++)
+    {
+        DDGIVolumeResourceIndices resourceIndices = DDGIVolumeBindless[volumeIndex];
+        DDGIVolumeDescGPU volume = UnpackDDGIVolumeDescGPU(DDGIVolumes[volumeIndex]);
+        const float blendWeight = DDGIGetVolumeBlendWeight(worldPos, volume);
+        if (blendWeight <= 0.f) continue;
+        const float3 surfaceBias = DDGIGetSurfaceBias(normal, cameraDirection, volume);
+        DDGIVolumeResources resources;
+        resources.probeIrradiance = GetTex2DArray(resourceIndices.probeIrradianceSRVIndex);
+        resources.probeDistance = GetTex2DArray(resourceIndices.probeDistanceSRVIndex);
+        resources.probeData = GetTex2DArray(resourceIndices.probeDataSRVIndex);
+        resources.bilinearSampler = GetBilinearWrapSampler();
+    #if DDGI_CASCADES
+        irradiance += cascadeRemaining * blendWeight * DDGIGetVolumeIrradiance(worldPos, surfaceBias, normal, volume, resources);
+        cascadeRemaining *= (1.f - blendWeight);
+        if (cascadeRemaining <= 0.f) break;
+    #else
+        irradiance += DDGIGetVolumeIrradiance(worldPos, surfaceBias, normal, volume, resources);
+        irradiance *= blendWeight;
+    #endif
+    }
+    return irradiance;
+}
+
+#ifndef GATHER_BLOCK
+#define GATHER_BLOCK 0
+#endif
+#ifndef GATHER_BLOCK_TENT
+#define GATHER_BLOCK_TENT 6.f // (pixels: a block's weight falls to 0 this far from where it was lit)
+#endif
+
+#if GATHER_BLOCK
+// RTXGI_GATHER_BLOCK: the indirect light gathered once per 4 x 4 pixel block, then upscaled (after the min / max depth
+// block upscale of screen space radiance cascades): two passes.
+// 1: a thread a block: the block lit at its nearest or its farthest surface pixel, alternately (a checkerboard of blocks,
+//    so that next to an edge both sides have a lit block close by). The irradiance and which pixel (alpha: 1 + its
+//    index in the block, 0: no surface) kept in rows below the image (the output is that much taller: DDGI_D3D12.cpp).
+// 2: a thread a pixel: the 3 x 3 blocks around it, each weighted by a tent on the distance to its lit pixel, how near
+//    that pixel's surface is to this one's plane (exp(-plane / (0.01 depth + 0.001))) and how alike their normals are
+//    (cos^8); a pixel none of them matches (an edge) gathers its own.
+#if GATHER_BLOCK == 2
+// (the group's 4 x 4 blocks and the ring around them: each block's lit irradiance (alpha 0: none), its lit pixel's
+// place, position and normal, loaded once)
+groupshared float4 gsBlockIrr[36];
+groupshared float3 gsBlockPos[36];
+groupshared uint gsBlockPx[36];      // the lit pixel: x | y << 16
+groupshared float3 gsBlockNrm[36];
+[numthreads(16, 16, 1)]
+#else
+[numthreads(8, 8, 1)]
+#endif
+void CS(uint3 DispatchThreadID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
     RWTexture2D<float4> GBufferA = GetRWTex2D(GBUFFERA_INDEX);
     RWTexture2D<float4> GBufferB = GetRWTex2D(GBUFFERB_INDEX);
     RWTexture2D<float4> GBufferC = GetRWTex2D(GBUFFERC_INDEX);
     RWTexture2D<float4> DDGIOutput = GetRWTex2D(DDGI_OUTPUT_INDEX);
-
-    // Load the albedo and primary ray hit distance
-    float4 albedo = GBufferA.Load(DispatchThreadID.xy);
-
-    // Primary ray hit, need to light it
-    if (albedo.a > 0.f)
+    uint2 size;
+    GBufferA.GetDimensions(size.x, size.y);
+    const float3 cameraPosition = GetCamera().position;
+#if GATHER_BLOCK == 1
+    const uint2 block = DispatchThreadID.xy;
+    const uint2 base = block * 4u;
+    if (any(base >= size)) return;
+    const bool nearest = ((block.x + block.y) & 1u) == 0u;
+    int best = -1;
+    float bestDepth = nearest ? 1e30f : -1.f;
+    [unroll] for (uint i = 0u; i < 16u; i++)
     {
-        // Convert albedo back to linear
-        albedo.rgb = SRGBToLinear(albedo.rgb);
-
-        // Load the world position, hit distance, and normal
-        float4 worldPosHitT = GBufferB.Load(DispatchThreadID.xy);
-        float3 normal = GBufferC.Load(DispatchThreadID.xy).xyz;
-
-        // Compute indirect lighting
-        float3 irradiance = 0.f;
-        float cascadeRemaining = 1.f;
-
-        // Get the structured buffers
-        StructuredBuffer<DDGIVolumeDescGPUPacked> DDGIVolumes = GetDDGIVolumeConstants(GetDDGIVolumeConstantsIndex());
-        StructuredBuffer<DDGIVolumeResourceIndices> DDGIVolumeBindless = GetDDGIVolumeResourceIndices(GetDDGIVolumeResourceIndicesIndex());
-
-        // TODO: sort volumes by density, screen-space area, and/or other prioritization heuristics
-        for(int volumeIndex = 0; volumeIndex < RTXGI_DDGI_NUM_VOLUMES; volumeIndex++)
+        const uint2 q = base + uint2(i & 3u, i >> 2);
+        if (any(q >= size) || GBufferA.Load(q).a <= 0.f) continue;
+        const float depth = length(GBufferB.Load(q).xyz - cameraPosition);
+        if (nearest ? depth < bestDepth : depth > bestDepth) { bestDepth = depth; best = int(i); }
+    }
+    float4 result = float4(0.f, 0.f, 0.f, 0.f);
+    if (best >= 0)
+    {
+        const uint2 q = base + uint2(uint(best) & 3u, uint(best) >> 2);
+        result = float4(GatherIrradiance(GBufferB.Load(q).xyz, GBufferC.Load(q).xyz), 1.f + float(best));
+    }
+    DDGIOutput[uint2(block.x, size.y + block.y)] = result;
+#else
+    const int2 blocks = int2((size + 3u) / 4u);
+    const int2 groupBlock = int2(GroupID.xy) * 4 - 1;  // (the ring's first block)
+    if (GroupIndex < 36u)
+    {
+        const int2 b = groupBlock + int2(GroupIndex % 6u, GroupIndex / 6u);
+        float4 lit = float4(0.f, 0.f, 0.f, 0.f);
+        float3 posB = float3(0.f, 0.f, 0.f);
+        uint px = 0u;
+        float3 nrmB = float3(0.f, 0.f, 0.f);
+        if (all(b >= 0) && all(b < blocks))
         {
-            // Get the DDGIVolume's resource indices
-            DDGIVolumeResourceIndices resourceIndices = DDGIVolumeBindless[volumeIndex];
-
-            // Get the volume's constants
-            DDGIVolumeDescGPU volume = UnpackDDGIVolumeDescGPU(DDGIVolumes[volumeIndex]);
-
-            float3 cameraDirection = normalize(worldPosHitT.xyz - GetCamera().position);
-            float3 surfaceBias = DDGIGetSurfaceBias(normal, cameraDirection, volume);
-
-            // Get the volume's resources
-            DDGIVolumeResources resources;
-            resources.probeIrradiance = GetTex2DArray(resourceIndices.probeIrradianceSRVIndex);
-            resources.probeDistance = GetTex2DArray(resourceIndices.probeDistanceSRVIndex);
-            resources.probeData = GetTex2DArray(resourceIndices.probeDataSRVIndex);
-            resources.bilinearSampler = GetBilinearWrapSampler();
-
-            // Get the blend weight for this volume's contribution to the surface
-            float blendWeight = DDGIGetVolumeBlendWeight(worldPosHitT.xyz, volume);
-        #if DDGI_CASCADES
-            // Cascades, finest first: each takes what its weight allows of what finer ones left over
-            if (blendWeight > 0)
+            lit = DDGIOutput[uint2(b.x, int(size.y) + b.y)];
+            if (lit.a > 0.f)
             {
-                irradiance += cascadeRemaining * blendWeight * DDGIGetVolumeIrradiance(worldPosHitT.xyz, surfaceBias, normal, volume, resources);
-                cascadeRemaining *= (1.f - blendWeight);
-                if (cascadeRemaining <= 0.f) break;
-            }
-            continue;
-        #endif
-            if(blendWeight > 0)
-            {
-                // Get irradiance for the world-space position in the volume
-                irradiance += DDGIGetVolumeIrradiance(
-                    worldPosHitT.xyz,
-                    surfaceBias,
-                    normal,
-                    volume,
-                    resources);
-
-                irradiance *= blendWeight;
+                const uint index = uint(lit.a + 0.5f) - 1u;
+                const uint2 r = uint2(b) * 4u + uint2(index & 3u, index >> 2);
+                posB = GBufferB.Load(r).xyz;
+                px = r.x | (r.y << 16);
+                nrmB = GBufferC.Load(r).xyz;
             }
         }
-
-        // Compute final color
+        gsBlockIrr[GroupIndex] = lit;
+        gsBlockPos[GroupIndex] = posB;
+        gsBlockPx[GroupIndex] = px;
+        gsBlockNrm[GroupIndex] = nrmB;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint2 q = DispatchThreadID.xy;
+    if (any(q >= size)) return;
+    float4 albedo = GBufferA.Load(q);
+    float3 color = 0.f;
+    if (albedo.a > 0.f)
+    {
+        albedo.rgb = SRGBToLinear(albedo.rgb);
+        const float3 pos = GBufferB.Load(q).xyz;
+        const float3 nrm = GBufferC.Load(q).xyz;
+        const float tol = 0.01f * length(pos - cameraPosition) + 0.001f;
+        const int2 local = int2(q / 4u) - groupBlock;  // (this pixel's block in the group's ring, 1 to 4)
+        float3 sum = 0.f;
+        float wsum = 0.f;
+        [unroll] for (int k = 0; k < 9; k++)
+        {
+            const int2 l = local + int2(k % 3 - 1, k / 3 - 1);
+            const uint s = uint(l.x + l.y * 6);
+            const float4 lit = gsBlockIrr[s];
+            if (lit.a <= 0.f) continue;
+            const uint packed = gsBlockPx[s];
+            const float2 d = abs(float2(packed & 65535u, packed >> 16) - float2(q));
+            const float tent = saturate(1.f - d.x / GATHER_BLOCK_TENT) * saturate(1.f - d.y / GATHER_BLOCK_TENT);
+            const float plane = abs(dot(nrm, gsBlockPos[s] - pos));
+            const float cosN = saturate(dot(nrm, gsBlockNrm[s]));
+            const float cos2 = cosN * cosN, cos4 = cos2 * cos2;
+            const float w = tent * exp(-plane / tol) * cos4 * cos4;
+            sum += w * lit.rgb;
+            wsum += w;
+        }
+        const float3 irradiance = (wsum > 0.02f || GATHER_TEST == 1) ? sum / max(wsum, 1e-6f) : GatherIrradiance(pos, nrm);
         color = (albedo.rgb / PI) * irradiance;
     }
-
+    DDGIOutput[q] = float4(color, 1.f);
+#endif
+}
+#elif GATHER_SPARSE
+// RTXGI_GATHER_SPARSE: the indirect light gathered at a quarter of the pixels, in three passes over the output.
+// 1: the even pixels (both coordinates even) gather, their irradiance stored in place (alpha 1: a surface);
+// 2: each 2 x 2 block's other three pixels take the even neighbours' irradiance, weighted by how near their surfaces are
+//    to their own (plane, normal) and bilinearly; a pixel none of them matches (an edge) gathers its own;
+// 3: the even pixels' irradiance to light (by their albedo).
+[numthreads(8, 4, 1)]
+void CS(uint3 DispatchThreadID : SV_DispatchThreadID)
+{
+    RWTexture2D<float4> GBufferA = GetRWTex2D(GBUFFERA_INDEX);
+    RWTexture2D<float4> GBufferB = GetRWTex2D(GBUFFERB_INDEX);
+    RWTexture2D<float4> GBufferC = GetRWTex2D(GBUFFERC_INDEX);
+    RWTexture2D<float4> DDGIOutput = GetRWTex2D(DDGI_OUTPUT_INDEX);
+    uint2 size;
+    DDGIOutput.GetDimensions(size.x, size.y);
+    const uint2 base = DispatchThreadID.xy * 2u;
+    if (any(base >= size)) return;
+#if GATHER_SPARSE == 1
+    const float4 a = GBufferA.Load(base);
+    float4 irr = float4(0.f, 0.f, 0.f, 0.f);
+    if (a.a > 0.f) irr = float4(GatherIrradiance(GBufferB.Load(base).xyz, GBufferC.Load(base).xyz), 1.f);
+    DDGIOutput[base] = irr;
+#elif GATHER_SPARSE == 2
+    [unroll] for (uint k = 1u; k < 4u; k++)
+    {
+        const uint2 o = uint2(k & 1u, k >> 1);
+        const uint2 q = base + o;
+        if (any(q >= size)) continue;
+        float3 color = 0.f;
+        float4 albedo = GBufferA.Load(q);
+        if (albedo.a > 0.f)
+        {
+            albedo.rgb = SRGBToLinear(albedo.rgb);
+            const float3 pos = GBufferB.Load(q).xyz;
+            const float3 nrm = GBufferC.Load(q).xyz;
+            const float tol = 0.01f * length(pos - GetCamera().position) + 0.005f;
+            float3 sum = 0.f;
+            float wsum = 0.f;
+            // (the even pixels around it: base, and base + 2 along each odd axis)
+            [unroll] for (uint m = 0u; m < 4u; m++)
+            {
+                const uint2 d = uint2(m & 1u, m >> 1);
+                if (any(d > o)) continue;
+                const uint2 s = base + d * 2u;
+                if (any(s >= size)) continue;
+                const float4 irr = DDGIOutput[s];
+                if (irr.a <= 0.f) continue;
+                const float plane = abs(dot(nrm, GBufferB.Load(s).xyz - pos)) / tol;
+                const float wn = saturate(dot(nrm, GBufferC.Load(s).xyz));
+                const float w = saturate(1.f - plane) * wn * wn * wn * wn;
+                sum += w * irr.rgb;
+                wsum += w;
+            }
+            const float3 irradiance = (wsum > 0.05f || GATHER_TEST == 1) ? sum / max(wsum, 1e-6f) : GatherIrradiance(pos, nrm);
+            color = (albedo.rgb / PI) * irradiance;
+        }
+        DDGIOutput[q] = float4(color, 1.f);
+    }
+#else
+    float4 albedo = GBufferA.Load(base);
+    float3 color = 0.f;
+    if (albedo.a > 0.f) color = (SRGBToLinear(albedo.rgb) / PI) * DDGIOutput[base].rgb;
+    DDGIOutput[base] = float4(color, 1.f);
+#endif
+}
+#else
+[numthreads(THGP_DIM_X, THGP_DIM_Y, 1)]
+void CS(uint3 DispatchThreadID : SV_DispatchThreadID)
+{
+    RWTexture2D<float4> GBufferA = GetRWTex2D(GBUFFERA_INDEX);
+    RWTexture2D<float4> GBufferB = GetRWTex2D(GBUFFERB_INDEX);
+    RWTexture2D<float4> GBufferC = GetRWTex2D(GBUFFERC_INDEX);
+    RWTexture2D<float4> DDGIOutput = GetRWTex2D(DDGI_OUTPUT_INDEX);
+    float3 color = float3(0.f, 0.f, 0.f);
+    float4 albedo = GBufferA.Load(DispatchThreadID.xy);
+    if (albedo.a > 0.f)
+    {
+        albedo.rgb = SRGBToLinear(albedo.rgb);
+        const float4 worldPosHitT = GBufferB.Load(DispatchThreadID.xy);
+        const float3 normal = GBufferC.Load(DispatchThreadID.xy).xyz;
+        color = (albedo.rgb / PI) * GatherIrradiance(worldPosHitT.xyz, normal);
+    }
     DDGIOutput[DispatchThreadID.xy] = float4(color, 1.f);
 }
+#endif

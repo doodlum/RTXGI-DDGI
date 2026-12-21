@@ -21,9 +21,20 @@ namespace Graphics
         // DDGIVolume Shader Compilation
         //----------------------------------------------------------------------------------------------------------
 
+        // The probes' ray mode (Configs' ddgi.ac.rayMode, set at Initialize and Reload): 0 per probe, 1 lattice per probe,
+        // 2 lattice segments, 3 lattice lines
+        int& ProbeRayMode()
+        {
+            static int mode = 0;
+            return mode;
+        }
+
         void AddCommonShaderDefines(Shaders::ShaderProgram& shader, const DDGIVolumeDesc& volumeDesc, bool spirv)
         {
             Shaders::AddDefine(shader, L"RTXGI_DDGI_RESOURCE_MANAGEMENT", std::to_wstring(RTXGI_DDGI_RESOURCE_MANAGEMENT));
+
+            // RTXGI_LATTICE=1 or RTXGI_SW_LINES=1: the probes' rays along the grid's lattice (ProbeRayCommon.hlsl, 256 rays)
+            if (ProbeRayMode() != 0) Shaders::AddDefine(shader, L"RTXGI_DDGI_LATTICE_RAYS", L"1");
 
             // The probe update shaders written to Shader Model 5.0 (Direct3D 11.0) rules: no load from a typed UAV the
             // pass writes except through its "read" name, whole texel writes, no thread sync in varying flow control

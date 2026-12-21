@@ -198,13 +198,13 @@ void RayGen()
                 // Probe coloring
                 if (abs(dot(ray.Direction, sampleDirection)) < 0.45f)
                 {
-                    if (probeState == RTXGI_DDGI_PROBE_STATE_ACTIVE)
-                    {
-                        color = ACTIVE_COLOR;
-                    }
-                    else if (probeState == RTXGI_DDGI_PROBE_STATE_INACTIVE)
+                    if (probeState == RTXGI_DDGI_PROBE_STATE_INACTIVE)
                     {
                         color = INACTIVE_COLOR;
+                    }
+                    else // active, or new (RTXGI_DDGI_PROBE_STATE_NEW: active, not classified yet)
+                    {
+                        color = ACTIVE_COLOR;
                     }
                 }
             }

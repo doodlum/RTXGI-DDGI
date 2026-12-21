@@ -85,6 +85,11 @@ namespace Configs
     struct DDGI
     {
         bool enabled = true;
+        // The global illumination method: DDGI (the volumes) or split radiance cascades (SplitRC.hlsl; RTXGI_SRC=1 at
+        // launch selects it, the UI switches); Split RC needs software voxels (the voxel configs)
+        bool splitRC = false;
+        bool srcAvailable = false;        // (set by the DDGI pass: its shaders compiled)
+        bool srcCatchUp = true;           // newly seen probes' catch-up rays
         bool reload = false;
         bool showProbes = false;
         bool showTextures = false;
@@ -113,7 +118,16 @@ namespace Configs
         uint32_t           acProbeBudget = 512;
         float              acTraceShare = 0.16f;
         uint32_t           acNewTraces = 4;     // a new probe's traces before the round robin (relocation and classification settle)
+        uint32_t           acRaysPerFrame = 0;  // (not 0) every probe every frame: this many of its rays traced, a fixed set (its rest kept), new probes all
+        float              acRpfHysteresis = 0.f; // (raysPerFrame) the blend's hysteresis (the rays are a running window already)
+        float              acRpfWindow = 1.f;   // (raysPerFrame) the blend's running mean over about this many full sets of rays
+        bool               acRpfSliceBlend = false; // (raysPerFrame) blend only the frame's slice (cheaper, wobbles); off: every ray, no hysteresis but rpfHysteresis
+        uint32_t           acRpfBlendEvery = 1; // (raysPerFrame, full blend) a probe blended every this many frames, in turn
+        float              acRpfBlendThreshold = 0.01f; // (raysPerFrame, full blend) > 0: a probe blended only when a traced ray changed by more than this (radiance, [0, 1]) or 5% of the spacing (distance); 0: every rpfBlendEvery frames
+        int                acRayMode = 0;       // ddgi.ac.rayMode: the probes' rays 0: per probe (spherical Fibonacci), 1: per probe on the lattice, 2: lattice segments (raysPerFrame), 3: lattice lines (raysPerFrame); env RTXGI_LATTICE / RTXGI_SW_SEGMENTS / RTXGI_SW_LINES set it before the file
+        bool               acDynamic = true;    // ddgi.ac.dynamic: probes near moving objects traced every frame (up to the trace share)
         DirectX::XMFLOAT3  cascadeAnchor = { 0.f, 0.f, 0.f };   // the active camera, set each frame
+        std::vector<rtxgi::AABB> movingBounds;                  // the moving instances' world boxes, set each frame
     };
 
     // ------------------------------------------------
@@ -257,6 +271,7 @@ namespace Configs
         bool        softwareRT = false;     // trace with the TinyBVH compute path instead of DXR
         bool        softwareProxy = true;  // software probe rays trace a meshoptimizer-simplified proxy with baked vertex albedo
         bool        softwareClusters = true; // software probe rays trace a cluster LOD cut, its one BVH rebuilt on a worker thread
+        bool        softwareVoxels = false;  // prototype: software probe rays trace the static scene as a voxel clipmap (shaders/include/SWVoxel.hlsl), moving instances as triangles
         float       clusterError = 4.0f;      // cluster LOD: the largest error kept, over the distance from the camera
         uint32_t    clusterTriangles = 128;
         bool        clusterMergePrimitives = true; // cluster LOD: one DAG a mesh, across its primitives (Nanite); false: a DAG a primitive   // cluster LOD: triangles a cluster (meshoptimizer clusterlod, at most 256)

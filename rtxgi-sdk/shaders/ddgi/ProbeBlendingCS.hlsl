@@ -213,6 +213,22 @@ static float4 g_DDGIBlendRayRotation = float4(0.f, 0.f, 0.f, 1.f);
 static float g_DDGIBlendHysteresisFrames = 1.f;
 // or, when not negative, the scheduler's own (a new probe's traces averaged evenly)
 static float g_DDGIBlendHysteresisOverride = -1.f;
+// Rays per frame (the schedule's z, bit 31 set): this frame's slice of the probe's fixed rays, k of them, ray j at
+// j * stride + slice; only they are blended, into a running mean: their weight in the texel against a full set's,
+// times the window (the schedule's w). x 0: off (every ray blended).
+static uint3 g_DDGIBlendRpf = uint3(0, 1, 0);
+
+// The blend's i-th ray (with rays per frame: of this frame's slice)
+int DDGIBlendRayIndex(int i)
+{
+    return g_DDGIBlendRpf.x != 0 ? int(uint(i) * g_DDGIBlendRpf.y + g_DDGIBlendRpf.z) : i;
+}
+
+// The rays the blend reads
+int DDGIBlendRayCount(DDGIVolumeDescGPU volume)
+{
+    return g_DDGIBlendRpf.x != 0 ? int(g_DDGIBlendRpf.x) : volume.probeNumRays;
+}
 
 #if RTXGI_DDGI_BLEND_SHARED_MEMORY
     // Cooperatively load the ray radiance and hit distance values into shared memory
@@ -221,24 +237,27 @@ static float g_DDGIBlendHysteresisOverride = -1.f;
     void LoadSharedMemory(int probeIndex, uint GroupIndex, RTXGI_DDGI_TEX_RO RayData, DDGIVolumeDescGPU volume, bool load)
     {
         int totalIterations = int(ceil(float(RTXGI_DDGI_BLEND_RAYS_PER_PROBE) / float(RTXGI_DDGI_PROBE_NUM_TEXELS * RTXGI_DDGI_PROBE_NUM_TEXELS)));
+        const int rayCount = min(DDGIBlendRayCount(volume), RTXGI_DDGI_BLEND_RAYS_PER_PROBE);
         for (int iteration = 0; iteration < totalIterations; iteration++)
         {
-            int rayIndex = (GroupIndex * totalIterations) + iteration;
-            if (!load || rayIndex >= RTXGI_DDGI_BLEND_RAYS_PER_PROBE) break;
+            // (slot i of the shared arrays: the blend's i-th ray)
+            const int slot = (GroupIndex * totalIterations) + iteration;
+            if (!load || slot >= rayCount) break;
+            const int rayIndex = DDGIBlendRayIndex(slot);
 
             // Get the coordinates for the probe ray in the RayData texture array
             uint3 rayDataTexCoords = DDGIGetRayDataTexelCoords(rayIndex, probeIndex, volume);
 
         #if RTXGI_DDGI_BLEND_RADIANCE
             // Load the ray radiance and store it in shared memory
-            RayRadiance[rayIndex] = DDGILoadProbeRayRadiance(RayData, rayDataTexCoords, volume);
+            RayRadiance[slot] = DDGILoadProbeRayRadiance(RayData, rayDataTexCoords, volume);
         #endif
 
             // Load the ray hit distance and store it in shared memory
-            RayDistance[rayIndex] = DDGILoadProbeRayDistance(RayData, rayDataTexCoords, volume);
+            RayDistance[slot] = DDGILoadProbeRayDistance(RayData, rayDataTexCoords, volume);
 
             // Get a random normalized probe ray direction and store it in shared memory
-            RayDirection[rayIndex] = DDGIGetProbeRayDirection(rayIndex, volume, g_DDGIBlendRayRotation);
+            RayDirection[slot] = DDGIGetProbeRayDirection(rayIndex, volume, g_DDGIBlendRayRotation);
         }
 
         // Wait for all threads in the group to finish their shared memory operations
@@ -355,10 +374,11 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
             int3 probeCoords = DDGIGetProbeCoords(probeIndex, volume);
 
             // Clear texels for probes that have been scrolled
-            bool scrollClear = false;
-            scrollClear |= DDGIClearScrolledPlane(probeCoords, 0, volume);
-            scrollClear |= DDGIClearScrolledPlane(probeCoords, 1, volume);
-            scrollClear |= DDGIClearScrolledPlane(probeCoords, 2, volume);
+            // (Each plane tested on its own: FXC has no |= on bool)
+            const bool clear0 = DDGIClearScrolledPlane(probeCoords, 0, volume);
+            const bool clear1 = DDGIClearScrolledPlane(probeCoords, 1, volume);
+            const bool clear2 = DDGIClearScrolledPlane(probeCoords, 2, volume);
+            const bool scrollClear = clear0 || clear1 || clear2;
             if(scrollClear)
             {
                 result = float4(0.f, 0.f, 0.f, 1.f);
@@ -385,29 +405,30 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
         float2 probeOctantUV = DDGIGetNormalizedOctahedralCoordinates(int2(threadCoords.xy), RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS);
         float3 probeRayDirection = DDGIGetOctahedralDirection(probeOctantUV);
 
-        int rayIndex = 0;
-
         // If relocation or classification are enabled, don't blend the fixed rays since they will bias the result
-        if(volume.probeRelocationEnabled || volume.probeClassificationEnabled)
-        {
-            rayIndex = RTXGI_DDGI_NUM_FIXED_RAYS;
-        }
+        const bool skipFixed = volume.probeRelocationEnabled || volume.probeClassificationEnabled;
+        const bool rpf = g_DDGIBlendRpf.x != 0;
+        const int rayCount = DDGIBlendRayCount(volume);
+        int i = (!rpf && skipFixed) ? RTXGI_DDGI_NUM_FIXED_RAYS : 0;
 
     #if RTXGI_DDGI_BLEND_RADIANCE
         // Backface hits are ignored when blending radiance
         // If more than the backface threshold of the rays hit backfaces, the probe is probably inside geometry
         // In this case, don't blend anything into the probe
         uint backfaces = 0;
-        uint maxBackfaces = uint((volume.probeNumRays - rayIndex) * volume.probeRandomRayBackfaceThreshold);
+        uint maxBackfaces = max(1u, uint((rayCount - i) * volume.probeRandomRayBackfaceThreshold));
     #endif
 
         // Blend each ray's radiance or distance values to compute irradiance or fitered distance
         result = float4(0.f, 0.f, 0.f, 0.f);
-        for ( ; rayIndex < volume.probeNumRays; rayIndex++)
+        for ( ; i < rayCount; i++)
         {
+            const int rayIndex = DDGIBlendRayIndex(i);
+            if (rpf && skipFixed && rayIndex < RTXGI_DDGI_NUM_FIXED_RAYS) continue;
+
             // Get the direction for this probe ray
         #if RTXGI_DDGI_BLEND_SHARED_MEMORY
-            float3 rayDirection = RayDirection[rayIndex];
+            float3 rayDirection = RayDirection[i];
         #else
             float3 rayDirection = DDGIGetProbeRayDirection(rayIndex, volume, g_DDGIBlendRayRotation);
         #endif
@@ -415,6 +436,7 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
             // Find the weight of the contribution for this ray
             // Weight is based on the cosine of the angle between the ray direction and the direction of the probe octant's texel
             float weight = max(0.f, dot(probeRayDirection, rayDirection));
+            const float rayWeight = DDGIGetProbeRayWeight(rayIndex);  // (lattice rays: its share of the sphere)
 
             // Get the coordinates for the probe ray in the RayData texture array
             uint3 rayDataTexCoords = DDGIGetRayDataTexelCoords(rayIndex, probeIndex, volume);
@@ -425,8 +447,8 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
             float  probeRayDistance = 0.f;
 
             #if RTXGI_DDGI_BLEND_SHARED_MEMORY
-                probeRayRadiance = RayRadiance[rayIndex];
-                probeRayDistance = RayDistance[rayIndex];
+                probeRayRadiance = RayRadiance[i];
+                probeRayDistance = RayDistance[i];
             #else
                 probeRayRadiance = DDGILoadProbeRayRadiance(RayData, rayDataTexCoords, volume);
                 probeRayDistance = DDGILoadProbeRayDistance(RayData, rayDataTexCoords, volume);
@@ -444,6 +466,7 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
             }
 
             // Blend the ray's radiance
+            weight *= rayWeight;
             result += float4(probeRayRadiance * weight, weight);
 
         #else // RTXGI_DDGI_BLEND_RADIANCE == 0
@@ -452,13 +475,13 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
             float probeMaxRayDistance = length(volume.probeSpacing) * 1.5f;
 
             // Increase or decrease the filtered distance value's "sharpness"
-            weight = pow(weight, volume.probeDistanceExponent);
+            weight = pow(weight, volume.probeDistanceExponent) * rayWeight;
 
             // Load the ray traced distance
             // Hit distance is negative on backface hits (for probe relocation), so take the absolute value of the loaded data
             float probeRayDistance = 0.f;
         #if RTXGI_DDGI_BLEND_SHARED_MEMORY
-            probeRayDistance = min(abs(RayDistance[rayIndex]), probeMaxRayDistance);
+            probeRayDistance = min(abs(RayDistance[i]), probeMaxRayDistance);
         #else
             probeRayDistance = min(abs(DDGILoadProbeRayDistance(RayData, rayDataTexCoords, volume)), probeMaxRayDistance);
         #endif // RTXGI_DDGI_BLEND_SHARED_MEMORY
@@ -484,6 +507,9 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
         // For distance, note that we are *not* dividing by the sum of the cosine weights, but to avoid branching here
         // we are still dividing by 2. This means distance values sampled from texture need to be multiplied by 2 (see
         // Irradiance.hlsl line 138).
+        // (rays per frame: no ray of this frame's slice in the texel's lobe, the texel kept)
+        const float sliceWeight = result.a;
+        if (rpf && sliceWeight <= 0.f) return false;
         result.rgb *= 1.f / (2.f * max(result.a, epsilon));
         result.a = 1.f;
 
@@ -493,6 +519,19 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
         // Get the history weight (hysteresis) to use for the probe texel's previous value
         // If the probe was previously cleared to completely black, set the hysteresis to zero
         float  hysteresis = (g_DDGIBlendHysteresisOverride >= 0.f) ? g_DDGIBlendHysteresisOverride : pow(volume.probeHysteresis, g_DDGIBlendHysteresisFrames);
+        if (rpf)
+        {
+            // (rays per frame: the slice's weight in the texel against a full set's, the mean weight of a ray (a cosine
+            // lobe's: 1/4; the distance's, the cosine to its exponent: 1/(2 (exponent + 1))) times the rays, times the
+            // window (the schedule's w): a running mean over about window full sets)
+        #if RTXGI_DDGI_BLEND_RADIANCE
+            const float meanWeight = 0.25f;
+        #else
+            const float meanWeight = 1.f / (2.f * (volume.probeDistanceExponent + 1.f));
+        #endif
+            const float full = meanWeight * float(volume.probeNumRays - (skipFixed ? RTXGI_DDGI_NUM_FIXED_RAYS : 0)) * max(g_DDGIBlendHysteresisOverride, 0.f);
+            hysteresis = full / (full + sliceWeight);
+        }
         if (dot(probeIrradianceMean, probeIrradianceMean) == 0) hysteresis = 0.f;
 
     #if RTXGI_DDGI_BLEND_RADIANCE
@@ -506,10 +545,18 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
         float3 irradianceSample = result.rgb;
 
     #if RTXGI_DDGI_BLEND_UNBIASED
-        // A large change either way (the original: only darker), so noise can't pull the history down
-        if (RTXGIMaxComponent(abs(probeIrradianceMean.rgb - result.rgb)) > volume.probeIrradianceThreshold)
+        // A large change either way (the original: only darker), so noise can't pull the history down. On a ramp
+        // (2026-12-20), not a cliff: the hysteresis falls by up to 0.75 as the change goes from the threshold to 4 times
+        // it. With the cliff, a texel whose change sat near the threshold kept 97% of its history one frame and 22% the
+        // next: next to the moving green cube, a probe that had kept its light while the cube passed over it
+        // (ProbeClassificationCS.hlsl) snapped to its first fresh trace in one frame (docs/GameIntegration.md 8.1).
+        {
+            const float change = RTXGIMaxComponent(abs(probeIrradianceMean.rgb - result.rgb));
+            if (!rpf) hysteresis = max(0.f, hysteresis - 0.75f * saturate((change - volume.probeIrradianceThreshold) / (3.f * volume.probeIrradianceThreshold)));
+        }
+        if (false)
     #else
-        if (RTXGIMaxComponent(probeIrradianceMean.rgb - result.rgb) > volume.probeIrradianceThreshold)
+        if (!rpf && RTXGIMaxComponent(probeIrradianceMean.rgb - result.rgb) > volume.probeIrradianceThreshold)
     #endif
         {
             // Lower the hysteresis when a large lighting change is detected
@@ -518,9 +565,9 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
 
         float deltaScale = 1.f;
     #if RTXGI_DDGI_BLEND_UNBIASED
-        if (abs(RTXGILinearRGBToLuminance(delta)) > volume.probeBrightnessThreshold)
+        if (!rpf && abs(RTXGILinearRGBToLuminance(delta)) > volume.probeBrightnessThreshold)
     #else
-        if (RTXGILinearRGBToLuminance(delta) > volume.probeBrightnessThreshold)
+        if (!rpf && RTXGILinearRGBToLuminance(delta) > volume.probeBrightnessThreshold)
     #endif
         {
             // Clamp the maximum per-update change in irradiance when a large brightness change is detected
@@ -551,10 +598,11 @@ bool DDGIBlendInteriorTexel(uint3 DispatchThreadID, uint3 GroupThreadID, uint3 G
         }
     #endif
     #if RTXGI_DDGI_BLEND_UNBIASED
-        // The format's smallest step either way (the original: only when darkening)
-        lerpDelta = min(max(c_threshold, abs(lerpDelta)), abs(delta)) * sign(lerpDelta);
+        // The format's smallest step either way (the original: only when darkening; rays per frame: none, the mean is
+        // of a slice)
+        if (!rpf) lerpDelta = min(max(c_threshold, abs(lerpDelta)), abs(delta)) * sign(lerpDelta);
     #else
-        if (RTXGIMaxComponent(result.rgb) < RTXGIMaxComponent(probeIrradianceMean.rgb))
+        if (!rpf && RTXGIMaxComponent(result.rgb) < RTXGIMaxComponent(probeIrradianceMean.rgb))
         {
             lerpDelta = min(max(c_threshold, abs(lerpDelta)), abs(delta)) * sign(lerpDelta);
         }
@@ -598,7 +646,7 @@ void DDGIProbeBlendingCS(
 {
     // Determine if this thread maps to a probe border texel
     bool isBorderTexel = (GroupThreadID.x == 0 || GroupThreadID.x == (RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS + 1)); // Border Columns
-    isBorderTexel |= (GroupThreadID.y == 0 || GroupThreadID.y == (RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS + 1));     // Border Rows
+    isBorderTexel = isBorderTexel || (GroupThreadID.y == 0 || GroupThreadID.y == (RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS + 1));     // Border Rows
 
     // Get the volume's index
     uint volumeIndex = GetDDGIVolumeIndex();
@@ -696,7 +744,14 @@ void DDGIProbeBlendingCS(
         uint2 schedule = asuint(scheduleTexel.xy);
         g_DDGIBlendHysteresisFrames = max(1.f, scheduleTexel.z);
         g_DDGIBlendHysteresisOverride = scheduleTexel.w;
-        if (schedule.x == RTXGI_DDGI_PROBE_SCHEDULE_SKIP)
+        // (z with bit 31: rays per frame, k in bits 0-8, the stride in 9-17, this frame's slice in 18-26)
+        const uint rpfBits = asuint(scheduleTexel.z);
+        if (rpfBits >> 31)
+        {
+            g_DDGIBlendRpf = uint3(rpfBits & 511u, (rpfBits >> 9) & 511u, (rpfBits >> 18) & 511u);
+            g_DDGIBlendHysteresisFrames = 1.f;
+        }
+        if (schedule.x == RTXGI_DDGI_PROBE_SCHEDULE_SKIP || schedule.x == RTXGI_DDGI_PROBE_SCHEDULE_TRACE_ONLY)
         {
             bool scrolled = false;
             if (IsVolumeMovementScrolling(volume))
@@ -706,7 +761,7 @@ void DDGIProbeBlendingCS(
             }
             if (!scrolled) blend = false;
         }
-        g_DDGIBlendRayRotation = DDGIGetScheduledRayRotation(probeIndex, schedule.y);
+        g_DDGIBlendRayRotation = schedule.y == 0xFFFFFFFFu ? float4(0.f, 0.f, 0.f, 1.f) : DDGIGetScheduledRayRotation(probeIndex, schedule.y); // (~0: fixed rays)
     }
 #if !RTXGI_DDGI_SM50
     if (!blend) return;

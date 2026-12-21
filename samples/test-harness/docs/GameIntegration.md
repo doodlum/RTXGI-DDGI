@@ -19,7 +19,11 @@ the two disagree, this document is current.
 Diffuse global illumination from DDGI probe cascades around the camera, with the probe rays traced in a
 compute shader instead of DXR.
 
-- **Direct3D 11.0 rules on the required path.** That means, for every shader in the pipeline:
+- **The target is Direct3D 11.3** (decided 2026-12-20; this design was written to the stricter 11.0 rules
+  below, which it still meets). Under 11.3 the second and third rules below no longer bind: typed UAV loads
+  of multi-channel formats (and so partial texel writes) are allowed, and so are more than 8 UAVs. The rest
+  stand: Direct3D 11.3 still runs Shader Model 5.0, with no wave intrinsics, and FXC keeps its own rules.
+- **Direct3D 11.0 rules on the required path** (as written). That means, for every shader in the pipeline:
   - Shader Model 5.0: resources at fixed registers, no register spaces, no resource arrays indexed at run
     time (a texture array declared at consecutive registers may be indexed by a literal only), no
     `ConstantBuffer<>`, no wave intrinsics;
@@ -420,6 +424,13 @@ probe selection: **[built]**, on by default.
 - New probes (scrolled in by camera movement, never traced, or made new by a teleport) are traced first,
   all of them, over the budget if need be, on each of their first `acNewTraces` frames (default 4), so
   that relocation and classification settle before the probe joins the round robin.
+- **Probes near moving objects** are traced next, every frame (`ddgi.ac.dynamic`, on by default; built
+  2026-12-20). The game passes each moving object's world box. In a cascade whose spacing is at most four
+  times the object's size, the probes within one spacing of the box are traced. In a coarser cascade, only
+  the probes within half the object's size. These traces come out of the 16% below, finest cascade first, up
+  to all of it. The round robin keeps at least a quarter of its share. Relocation only works from traced rays:
+  a relit probe's cached hits don't have the object where it is now. So without this rule, a probe an object
+  moves onto waits up to 125 frames to be pushed out.
 - Of the rest of the budget, 16% of the probes are **traced**: their rays are traced and each hit is stored
   in a hit cache (position and distance; albedo, emissive and normal).
 - The rest are **relit**: their cached hits are shaded again with fresh shadow rays and the current probe
@@ -429,7 +440,25 @@ probe selection: **[built]**, on by default.
 So with the defaults a frame traces about 82 probes' rays (21,000 probe rays) and relights 430 probes
 (110,000 cached hits, each with a shadow ray). A change in lighting reaches all probes in 20 frames; a
 change in geometry is seen by a probe when it is next traced, up to 125 frames later, unless the probe is
-new. Nothing raises the priority of probes near an object that changed: not built.
+new, or near an object that is moving (above).
+
+**Measured** on `config/sponza-cascades.ini`, whose green 1 m emissive cube slides ±6 m (up to 3.8 m/s), from
+frame 400 to 1000 (`RTXGI_PROBE_INSIDE=1` reads the finest cascade's probe positions back each frame and counts
+those inside a moving object):
+
+| Moving-object rule | Active probes inside the cube, mean a frame | GPU frame (ms) | DDGI (ms) | Probes traced for the cube a frame |
+| --- | --- | --- | --- | --- |
+| Off | 0.40 (up to 0.85 over 100 frames) | 1.798 | 1.096 | 0 |
+| On | 0 (never) | 1.815 | 1.113 | 31.5 |
+
+With the rule on, the few probes left inside the cube are classified inactive, so shading doesn't use them.
+A first version traced the probes within one spacing in all five cascades: about 55 probes, and 0.27 ms more
+DDGI. Most of that was the coarse cascades' blend, relocation and classification passes, which do real work
+every frame once they have any probe to update. Those runs are single runs, and this frame's noise is about
+±0.2 ms between runs.
+
+**Not done:** an object drops out of the rule 20 frames after it stops, when the harness counts it at rest.
+From then on its neighbours are left to the round robin. Objects that change without moving (a door's mesh swapped, a cell streamed in) aren't covered.
 
 After a teleport every probe is new: 40,960 probe traces over four frames, that is four full updates
 (section 9.11).
@@ -539,21 +568,139 @@ indirect lighting pass.
 | Camera teleports, or the world changes | Snapshot waited for; probes cleared; cascades snap; schedule restarts | Same frame, after the wait; probes refill over 4 frames |
 | A light changes | Probe hits are relit | Within 20 frames (all probes relit or traced) |
 | Geometry changes near a probe | The probe's rays are traced again in its turn | Up to 125 frames |
+| An object moves near a probe | The probe is traced every frame (section 7.1) | Same frame |
 
 "When rays see it" is when the traced scene is right. The lit image follows through the probes'
 hysteresis, which these rows do not include. The latencies in the last two rows were derived from the
 schedule's settings, not measured, and assume no probes are new: while the camera moves, new probes take
 their traces first and the round robin for the rest slows by that much.
 
+### 8.1 A moving emissive object: flicker and frozen volumes (2026-12-20)
+
+The green cube in `config/sponza-cascades.ini` showed two faults the probe schedule didn't cause. Both
+also appeared with the schedule off.
+
+**Probes switching off around the moving cube (the flicker).** It showed only with the camera cascades: the
+cascades' finest spacing is 2 m, and the configured single volume's is about 0.5 m, so there each probe lit far
+less floor. Classification (`ProbeClassificationCS.hlsl`) marks a probe inactive when more than a quarter of its
+fixed rays hit backfaces (it's inside something), and surfaces don't use an inactive probe. The cube switched
+probes off in two ways, and each time a probe's light dropped out of metres of floor in one frame:
+- **A probe the cube was pushing blinked off one frame in three.** Relocation runs first, on the same rays.
+  When the cube's face moved over a probe, relocation pushed it out, and classification, reading the rays from
+  where it had been, switched it off. Traced from its new place two frames later, it came back on, and then the
+  cube caught up again.
+- **A probe the cube swallowed was off for about 15 frames.** Once relocation had pushed it to its limit (0.45 of
+  the spacing), the cube overtook it, and it stayed off until the cube had passed.
+
+The fix: a probe swallowed by a moving object stays active. Classification tells it from a probe inside a wall:
+one that was classified active, traced from outside, and then finds itself inside geometry was overrun by
+something moving (static geometry doesn't come to a probe), and it keeps its state. A probe that has just been
+reset or scrolled in has a new state, `RTXGI_DDGI_PROBE_STATE_NEW` (0.5): active wherever a state is read, since
+the checks compare with inactive or truncate to an integer. If that probe is inside geometry, it goes inactive
+as before. While swallowed, the probe's irradiance holds, because blending skips a trace with that many
+backfaces. Its distances shrink to the cube around it, so surfaces near it weigh it down smoothly. The probe
+visualization draws a new probe as active.
+
+The classification change needs a second one, in blending (`ProbeBlendingCS.hlsl`, unbiased path). Unbiased
+blending drops the hysteresis by 0.75 (from 0.97 to 0.22) when a probe's new irradiance differs from its history
+by more than `probeIrradianceThreshold` (0.2). A probe that kept its light while the cube passed over it often
+came back with a difference just over 0.2, and it snapped to its first fresh trace in one frame. The drop is now
+a ramp: it grows from 0 at the threshold to the full 0.75 at four times it. A big change, such as a light
+switched off, still gets the full speed-up. The SDK's original (biased) blending is unchanged.
+
+Measured on consecutive frames (`RTXGI_SCREENSHOT_SEQ="<first> 1 60"`, indirect only) from the default camera,
+at three points in the cube's travel, with `tools/tests/flicker.ps1 -Block 16`. That takes the mean of
+|I(t+1) − 2I(t) + I(t−1)| in luminance over 16-pixel block means, so per-pixel noise drops out, over the scene
+without the settings panel. Mean / worst frame, one run each:
+
+| Setup | Frames 600–659 | 700–759 | 850–909 |
+| --- | --- | --- | --- |
+| Cube still (the noise floor), schedule off | 0.16 / 0.19 | | |
+| Before, schedule off | 0.65 / 1.71 | | |
+| Before, relocation off | 0.17 / 0.55 | | |
+| Before, classification off | 0.17 / 0.28 | | |
+| Classification change alone, schedule off | 0.27 / 1.62 | 0.15 / 0.19 | 0.22 / 0.84 |
+| Classification change alone, schedule on | 0.25 / 1.59 | 0.12 / 0.70 | 0.18 / 0.77 |
+| **With the ramp, schedule off** | **0.21 / 0.36** | **0.15 / 0.19** | **0.19 / 0.48** |
+| **With the ramp, schedule on** | **0.19 / 0.65** | **0.12 / 0.70** | **0.15 / 0.41** |
+
+The ramp also removed the pops seen from the lower camera before the classification change (worst frame 9.8 to
+3.7). With the cube held still, the scene renders the same as before the classification change (a mean
+difference of 0.03 in 8-bit levels, at most 3). Checked by eye with the cascades on, with both changes and the
+two below in: the flicker is gone.
+
+With the schedule on, a step of about 0.7 is left at two of the three points. A probe beyond the one-spacing
+margin around the cube is traced only in its turn (about every 125 frames) and catches up in one step.
+
+Measured and not kept (the user kept the classification change and the ramp):
+- **A damped return toward the grid point in relocation.** Without it, a probe beside the cube jumps 0.27 m away
+  and back on alternate frames. It lowered the measure about 10% (0.21 to 0.19 with the schedule off).
+- **Two probe spacings of every-frame tracing around an emissive moving object, instead of one.** It removed the
+  step above with the schedule on (worst 0.31), for about 0.05 ms.
+
+Tried and dropped, because they changed nothing on screen:
+- keeping a probe's state only while relocation could still move it;
+- an on/off margin for the backface share;
+- clamping relocation's move at its limit (alone, it made about 48 probes a frame oscillate).
+
+The tools: `RTXGI_PROBE_INSIDE=2` writes every probe that moved or changed state to `probe-changes.txt`
+(`RTXGI_PROBE_INSIDE_VOLUME=<n>` picks the cascade). Cascades 1 and 2 had no state changes around the cube,
+so all of it was in the finest cascade.
+
+**A volume frozen while the cube moved.** This one shows with the cascades off and probe variability on. The
+stock sample stops updating a volume whose variability says it has converged. It started again only for a
+light, the sky or the volume itself changing, never for moving geometry. A moving object whose box overlaps a
+volume now restarts its convergence count. Measured on `config/x-var.ini` (one Sponza volume, the cube) and
+`x-var-nocube.ini`:
+- **Without the cube:** the volume converges by frame 200 and stops (probe trace 0 ms).
+- **With the cube moving:** it keeps updating (about 1.05 ms of trace every frame).
+
+Before the fix, the cube didn't count, so the volume froze just as it does without the cube.
+
 ## 9. Measurements
 
-> **Status of the numbers (read first).** The work was handed over before the final measurement run.
-> Sections 9.2 to 9.10 hold the timings and images of the build **before** review round 2. Since then the
-> probe ray shading changed on both the hardware and the software path (bounce light from all cascades, the
-> far field past a ray's end, one shadow ray for all local lights), and a full update became 16 to 40%
-> dearer on both: section 9.14 has the three timings taken after the change. Every table in 9.2 to 9.10
-> must be re-run (`tools/tests/finalbatch2.sh`, `docs/Handover.md`). Sections 9.11 to 9.15 are from builds
-> after round 2 and say which.
+> **Status of the numbers (read first).** Section 9.0 holds the current numbers: the whole measurement list
+> re-run on Windows on an RTX GPU with GPU timestamps, 2026-12-20. Sections 9.1 to 9.15 are the earlier runs
+> on a Mac under the Game Porting Toolkit (no GPU timestamps; timing by repeated passes), kept for their
+> method and history; where they and 9.0 disagree, 9.0 is current. The full record of the Windows work, with
+> what changed and why, is `docs/Handover.md`, "Windows session".
+
+### 9.0 Current numbers (Windows, RTX GPU, Direct3D 12, 2026-12-20)
+
+Runs: `tools/tests/final.ps1` (the port of `finalbatch2.sh`), `hitch.ps1`, `pairs.ps1`, `suite.ps1`; outputs
+under `out/tests/`, image comparisons in `out/tests/image-results.txt`. Each timing is the upper median of the
+log's per-100-frame GPU timestamp averages from frame 300 to the run's end (5 to 8 of them), taken before the last top-level change except the two 200,000 rows (after it; it changes only scenes with over 2,048 top-level items). Images: `imgdiff.ps1`, the left 62% of the frame (the UI excluded).
+
+**Probe trace, ms** (the DDGI ray pass; the frame's other DDGI passes add about 0.6–1 ms on either path):
+
+| Scene | Full update, software | Full update, hardware | Schedule on, software | Schedule on, hardware |
+| --- | --- | --- | --- | --- |
+| Sponza | 1.04 | 0.67 | 0.15 | 0.22 |
+| 100 Sponzas | 1.92 | 1.18 | 0.20 | 0.29 |
+| The pile | 3.27 | 1.30 | 0.27 | 0.28 |
+| 20,000 boxes | 1.57 | 0.70 | 0.18 | 0.22 |
+| 100 Sponzas + 200,000 boxes | 2.69 | | | |
+| 200,000 boxes in one Sponza | 4.10 | | | |
+
+With the schedule on, which is the default, the software path costs no more than hardware. A full update
+costs 1.5 to 2.5 times hardware.
+
+**Images** (indirect light only, software against hardware, mean luminance): Sponza 0.2%, 20,000 boxes 0.5%,
+turned 0.5%, the pile 0.3% and 0.1% (its two cameras). Half-length rays against full: 0.5–0.6%. The leak check (sky only, enclosed aisle):
+software within 0.6% of hardware.
+
+**Moving world** (every frame timed, judged on pairs of frames because presents alternate on the larger scenes):
+walks through clutter, 17,600 moving boxes, 100 Sponzas, streaming, 200,000 objects, 100,000 movers past the
+top level's capacity, teleports and the world-change call, without screenshots in the timed window: no pair of frames over twice the median pair. `d-20k` walk: worst frame
+9.3 ms against hardware's 7.7–9.2.
+
+**Frame thread** (CPU, per frame): 0.2–0.4 ms with up to about 1,000 moving instances; 2.5 ms for 17,600; 10 ms
+for 65,536 (the top level's capacity).
+
+**Load:** the proxy's vertices and the cells' attributes are baked on the GPU over the first frames of a scene (64 threads per triangle or vertex), and the first proxy BVH is built on a worker thread. Worst load frame: Sponza 164 ms, 20,000 boxes 172–205, 100 Sponzas + 200,000 boxes 233 (about ±20% between runs), all the first frame's GPU work (hardware Sponza's is 62 ms), plus frame 1's scene setup (88–182 ms on the software path); once per scene, before GI starts.
+
+**Direct3D 11.0:** the nine Direct3D 11 path shaders compile with FXC as `cs_5_0` and need no later feature.
+They have not run on a Direct3D 11 device.
 
 ### 9.1 Setup and method
 
@@ -930,6 +1077,210 @@ Neither is faster or measurably different in the image here (sections 9.7, 9.8).
 reports; also optional, not built.
 
 Hardware ray tracing (DXR) remains the harness's reference path and is what "hardware" means in section 9.
+
+### 11.1 A CUDA tracer for NVIDIA GPUs (design, 2026-12-20; phase 0 measured: no-go)
+
+**Phase 0 result (RTX 4080, driver 610.88, CUDA 13.2, 2026-12-20). The cubin is no faster than the HLSL
+kernel, so the CUDA path stops at phase 0.**
+
+`tools/cudatrace` (built by `build.ps1`) loads one frame's scene that the harness dumped
+(`RTXGI_SW_DUMP=900` writes `swdump/`). It builds that frame's full update probe rays: 5 cascades × 2,048
+probes × 256 rays, 2,621,440 rays, spherical Fibonacci directions under one random rotation. On one D3D12
+device it traces them with four kernels, timed by GPU timestamps (median of 10):
+- the HLSL kernel (`TraceCS.hlsl`, `SWKernel.hlsl` trace only, dxc `cs_6_6 -O3` as in the harness);
+- the same HLSL kernel with persistent waves (`WaveReadLaneFirst` plus an atomic ray counter);
+- the CUDA port (`SWTrace.cu`) as an sm_89 cubin, created and launched by
+  `NvAPI_D3D12_CreateCubinComputeShaderWithName` and `NvAPI_D3D12_LaunchCubinShader` on the same queue,
+  both one thread per ray and with persistent warps.
+
+**The launch works.** Every scene has the same hit or miss and the same t on every ray. 0.02–0.09% of rays
+record a different triangle at the same t: ties, such as coincident faces. On the pile, 14 rays have t
+differing by more than 1e-4 relative.
+
+Closest hit rays, ms:
+
+| Scene (dump) | HLSL | HLSL persistent | CUDA | CUDA persistent |
+| --- | --- | --- | --- | --- |
+| Sponza (`s-lod`) | 0.548 | **0.484** | 0.545 | 0.510 |
+| 100 Sponzas (`w-lod`) | 1.087 | 0.941 | 1.004 | **0.935** |
+| The pile (`w-lod-ov`) | 2.236 | 1.998 | 2.068 | **1.952** |
+| 20,000 boxes (`d-20k`) | 1.171 | **1.002** | 1.106 | 1.007 |
+| 100 Sponzas + 200,000 boxes (`w-200k`) | 2.045 | **1.797** | 1.936 | 1.805 |
+
+Any hit rays (the same rays, `acceptFirst`), ms:
+
+| Scene | HLSL | HLSL persistent | CUDA | CUDA persistent |
+| --- | --- | --- | --- | --- |
+| Sponza | 0.324 | **0.294** | 0.329 | 0.309 |
+| 100 Sponzas | 0.612 | 0.534 | 0.556 | **0.513** |
+| The pile | 0.991 | 0.883 | 0.864 | **0.830** |
+| 20,000 boxes | 0.621 | **0.529** | 0.586 | 0.532 |
+| 100 Sponzas + 200,000 boxes | 1.231 | **1.079** | 1.161 | 1.082 |
+
+- **CUDA persistent against HLSL persistent:** between 6% faster (the pile's any hit rays) and 5% slower
+  (Sponza). That is far short of the 1.3× go bar.
+- **The tuning that CUDA adds changed nothing beyond noise on 20,000 boxes** (±2%): block size 32/64/128,
+  the first 8 or 16 stack entries in shared memory (Ylitie et al.), a 24-entry stack, and register caps
+  of 64 and 96. The kernel uses 72 registers and a 512-byte local-memory stack, with no spills.
+- **The 10–15% that persistent threads give is available in HLSL.** On D3D12 it uses wave ops, as above.
+  D3D11 has no wave ops: there it needs a per-thread atomic, or NVAPI's HLSL extensions on NVIDIA. Those
+  D3D11 variants are not measured.
+- **What the gap to hardware is not.** It is not the shader language or compiler, and not the stack. A
+  cubin, NVIDIA's own compiler and Ylitie's stack layout traced these rays no faster. What remains is the
+  traversal work itself: the nodes and triangles visited per ray, and the memory latency of fetching them.
+  Hardware does that work on RT cores.
+
+**Persistent threads, legal on D3D11** (no wave operations), were measured on three dumps: each thread takes
+its next ray with a plain `InterlockedAdd`. They were as fast as the wave version, within 1%. On the 200,000
+box scene's any hit rays they were faster, 1.001 ms against 1.079.
+
+**In the harness** (on by default; `RTXGI_SW_PERSISTENT=0` turns it off), the probe trace (cluster LOD path) runs as
+persistent threads with a per-thread atomic. There is a counter slot per (volume, repeat) launch, zeroed once a
+frame, so the volumes' launches need no barrier between them.
+
+The D3D11 reference shader (`ProbeTraceCS_DX11.hlsl`) has the same option, `SW_PERSISTENT=1`, with the ray
+counter at u3. The game zeroes it before each dispatch and dispatches only enough groups to fill the GPU.
+- **FXC:** all three trace passes compile as `cs_5_0` (FXC 10.0.26100, 11–22 s each), with neither D3D11.1+
+  flag in the listings.
+- **The loop must be bounded:** with an endless `for (;;)`, FXC aborts with an internal error even with
+  `[loop]`.
+- **Never executed:** like the rest of that shader.
+
+Probe trace ms, mean over frames 400–1000, one run each:
+
+| Scene | Off | On | Change |
+| --- | --- | --- | --- |
+| Sponza | 1.035 | 1.021 | −1% |
+| 100 Sponzas | 1.932 | 1.887 | −2% |
+| The pile | 3.316 | 3.056 | −8% |
+| 20,000 boxes | 1.598 | 1.469 | −8% |
+| 100 Sponzas + 200,000 boxes | 2.941 | 2.575 | −12% |
+| 20,000 boxes, schedule on | 0.179 | 0.174 | −3% |
+
+- **Smaller than the benchmark's 10–15%.** The real trace also shades each hit and casts its shadow rays in
+  the same thread.
+- **Repeated in three rounds of back-to-back off/on pairs** (`out/tests/persist-rep`): the trace was lower in
+  all 12 pairs. Sponza −6 to −9%, 20,000 boxes −11 to −16%, with the schedule −2 to −3%, 200,000 boxes −4 to
+  −7%. The GPU frame was lower in 10 of 12 pairs (Sponza −0.03 to −0.10 ms, 20,000 boxes −0.19 to −0.43 ms).
+  The two exceptions are 200,000 boxes, +0.16 and +0.26 ms on a 13 ms frame whose other passes vary that much.
+  Hence the default.
+- **Images:** identical with the switch on and off on 20,000 boxes and the pile (mean absolute difference
+  0.00).
+
+The design that phase 0 tested follows, kept for the record.
+
+**Goal.** On NVIDIA GPUs, run the ray traversal as a CUDA kernel that NVAPI launches on the game's own
+D3D11 device, in its own command stream. No CUDA context and no cross-API synchronisation. Every other
+GPU, and NVIDIA GPUs where the launch fails, keep the HLSL kernel. The target is the full update's trace:
+1.57 ms software against 0.70 ms hardware on 20,000 boxes (section 9.0), 3.27 against 1.30 on the pile.
+
+**What NVAPI offers** (the repo's `thirdparty/nvapi/nvapi.h`, lines 16857–16930 for D3D12, 16996–17100 for D3D11):
+
+| Call | Use |
+| --- | --- |
+| `NvAPI_D3D11_CreateCubinComputeShader[Ex/WithName]` | Loads a compiled cubin and fixes the block size (`Ex` adds dynamic shared memory) |
+| `NvAPI_D3D11_LaunchCubinShader(ctx, shader, grid, params, size, reads[], writes[])` | Records the launch in the D3D11 context. The read and write handle lists let the driver order it against draws and dispatches, as it does for D3D11 UAVs |
+| `NvAPI_D3D11_GetResourceHandle` + `NvAPI_D3D11_GetResourceGPUVirtualAddress` | A buffer's GPU address, passed to the kernel as a pointer |
+| `NvAPI_D3D11_CreateShaderResourceView` / `CreateSamplerState` + `GetCudaTextureObject` | A texture readable from the kernel (not needed: the kernel reads only buffers) |
+| `NvAPI_D3D11_IsFatbinPTXSupported` | Whether the driver accepts PTX inside a fatbin (JIT for future architectures) |
+| `NvAPI_D3D12_*` equivalents | The same on D3D12. The D3D12 launch has no handle lists: the app records its own barriers |
+
+- **Status of these calls.** The repo's header marks every one "Experimental API for internal use. DO
+  NOT USE!". This is the mechanism DLSS uses on D3D11 and D3D12, so drivers carry it. NVIDIA's online NVAPI
+  reference now documents parameter structs for it (`NVAPI_D3D11_CREATE_CUBIN_SHADER_PARAMS`,
+  `NVAPI_D3D12_CREATE_CUBIN_SHADER_PARAMS`), so a newer NVAPI SDK has a documented form. That form is not in
+  this repo: upgrading NVAPI is a download, not yet done.
+- **Proton.** dxvk-nvapi forwards cubin launches to vkd3d-proton through `VK_NVX_binary_import` for D3D12.
+  I found no source saying the D3D11 launch is forwarded under DXVK. Treat Linux and the Steam Deck as the
+  HLSL path until tested.
+
+**Why CUDA can be faster than the HLSL kernel.** The HLSL kernel is limited by `cs_5_0`. The kernel itself
+stays software traversal: RT cores are reachable only through OptiX, DXR or Vulkan RT, not from a cubin.
+What CUDA adds:
+- **Warp intrinsics** (`__ballot_sync`, `__shfl_sync`, `__activemask`). These enable Ylitie et al.'s
+  CWBVH tricks: postpone triangle tests until enough lanes of a warp have triangles, and warp-wide
+  decisions. Our CWBVH8 layout comes from the same paper (through TinyBVH), and the paper's 2× speedup was
+  measured in CUDA.
+- **Persistent threads with dynamic ray fetch.** Warps pull rays from an atomic counter, so a few long rays
+  do not hold a whole block (Aila & Laine; a 1.5–2× gain on 2009 hardware, smaller on newer GPUs).
+- **Stack placement.** The 48-entry `uint2` stack becomes local memory in HLSL. CUDA can keep its top
+  entries in shared memory and spill the rest.
+- **Loads and code generation.** `ld.global.nc.v4` (read-only cache) for nodes and triangles, `__launch_bounds__`
+  and register caps for occupancy, and SASS from nvcc compiled offline instead of by the driver from DXBC.
+  Nsight Compute can profile the kernel in isolation.
+
+None of this is measured. The gain could be anywhere from nothing to about 2×. Even 2× on 20,000 boxes
+would bring 1.57 ms to about 0.8, near hardware's 0.70. Phase 0 below decides whether to go on.
+
+**Kernel boundary: trace in CUDA, everything else stays in HLSL.** `SWKTrace(O, D, tmin, tmax,
+acceptFirst)` in `include/SWKernel.hlsl` is self-contained: it reads four buffers (top level, nodes,
+triangles, and for the alpha test the baked attributes) and returns a hit. The CUDA path ports only that.
+- **Pass A (HLSL):** the probe trace shader writes its rays (origin, direction, tmin, tmax, 32 bytes) to a
+  ray buffer instead of tracing them. Passes 1 and 2 of the schedule (section 7.3) keep their logic.
+- **Pass B (CUDA, closest hit):** traces the ray buffer and writes a hit buffer: t, triangle, instance, the
+  barycentrics, flags, the normal, 32 bytes.
+- **Pass C (HLSL):** shades the hits (the baked attributes, unchanged) and writes the shadow rays to a
+  second ray buffer.
+- **Pass D (CUDA, any hit):** the same kernel with `acceptFirst`. It writes one bit per shadow ray.
+- **Pass E (HLSL):** finishes the lighting and writes the ray data texture.
+
+This gives three extra dispatches per cascade and small buffers: 300,000 rays use about 10 MB for rays and
+hits. The kernel writes only buffers, through GPU addresses, so it needs no D3D11 surface interop, which
+the D3D11 header does not offer. The HLSL path stays exactly as it is, and the kernel choice is made once
+at load.
+
+**The port.**
+- Source: `cuda/SWTrace.cu`, a straight port of `SWKTrace`, `SWKTopLeaf`, `SWKTraceBVH` and
+  `SWKAlphaPass`. Same data layout, so the CPU builders and uploads do not change.
+- Entry: `extern "C" __global__`, one parameter struct: the buffer addresses, ray count, mode, alpha mode,
+  and the dither seed.
+- Builds: `nvcc -cubin` once per architecture: sm_75 (Turing), sm_86 (Ampere), sm_89 (Ada), sm_120
+  (Blackwell). The right one is picked at load from `NvAPI_GPU_GetArchInfo`, with PTX inside a fatbin for
+  newer GPUs where `IsFatbinPTXSupported` says yes. The installed CUDA 13.2 builds for sm_75 and newer.
+  Pre-Turing NVIDIA GPUs use HLSL.
+- The cubins are built offline and shipped as data. The game needs no CUDA runtime.
+
+**Phases, each with a go/no-go.**
+0. **Measure before integrating** (harness, D3D12). `RTXGI_SW_DUMP` writes one frame's four buffers and
+   its full-update probe rays.
+   - A standalone CUDA benchmark (`tools/cudatrace`) traces them with `cudaEvent` timing.
+   - A trace-only HLSL kernel traces the same rays in the harness, timed by GPU timestamps.
+   - The hits must match: the same triangle on 99.9% or more of rays, and t within 1e-4 relative.
+   - Scenes: Sponza, 20,000 boxes, the pile, 100 Sponzas + 200,000 boxes.
+   - **Go only if CUDA's trace is at least 1.3× faster on 20,000 boxes and the pile.** Otherwise stop here
+     and record the numbers in section 9.
+1. **Harness, D3D12:** launch the cubin with `NvAPI_D3D12_LaunchCubinShader` inside the frame, as passes
+   A–E, behind `RTXGI_SW_CUDA=1`.
+   - Pass: image within 0.5% of the HLSL path (`imgdiff.ps1`), the moving-world and teleport frame-pair tests
+     unchanged, and probe trace time below the HLSL path on every scene in 9.0.
+   - The harness renders with D3D12 only, so this measures the D3D12 launch, the same driver mechanism as
+     D3D11's.
+2. **D3D11:** a minimal D3D11 test (the reference shader `ProbeTraceCS_DX11.hlsl`, split into A, C and E)
+   launching the same cubin with `NvAPI_D3D11_LaunchCubinShader`, its read and write handle lists naming
+   the four scene buffers and the ray and hit buffers. This is the first execution of any D3D11 code in
+   this project (section 7.3: never executed). Pass: the same hits as phase 0.
+3. **Game:** NVIDIA GPUs at Turing or newer, with a successful cubin create, take the CUDA path. Everything
+   else stays on HLSL, and a failed create or launch falls back once and logs.
+
+**Risks.**
+- The internal-use status above: a driver could change or drop the calls. Fallback to HLSL is mandatory, and
+  the newer documented NVAPI form should be used once downloaded.
+- One cubin build per architecture, and one more for each new architecture without PTX support.
+- Splitting the shader into passes costs buffer bandwidth and three dispatches per cascade. Phase 1
+  measures it, and the schedule's lighting-only probes (pass 2) need tracing only for uncached rays.
+- The D3D11 launch's hazard tracking covers only the handles listed. A missing handle is a race, not an
+  error.
+
+**Alternative considered: OptiX through CUDA interop.** This is the only route from D3D11 to the RT cores,
+and it could reach hardware's numbers. It needs a CUDA context, OptiX acceleration structures built and
+refit from the cells in CUDA, the scene buffers imported (`cudaImportExternalMemory` with D3D11 resource
+handles), and a fence or keyed mutex every frame between the D3D11 and CUDA streams. NVIDIA's newer
+CUDA driver docs mark the older `cudaGraphicsD3D11*` interop deprecated; external memory is its replacement.
+That is a second ray tracing backend with its own BVHs, not a faster kernel, so it is not proposed here.
+
+**Cheaper check worth running in phase 0:** NVAPI's HLSL shader extensions (`NvShfl`, `NvBallot`, already
+in `thirdparty/nvapi`) give D3D11 shaders warp intrinsics without CUDA. If phase 0 shows the gain comes
+from warp-level tricks, the HLSL kernel might get most of it this way and stay a single path.
 
 ## 12. Review history
 

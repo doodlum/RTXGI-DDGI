@@ -67,6 +67,11 @@
 // Probe classification states
 #define RTXGI_DDGI_PROBE_STATE_ACTIVE 0     // probe shoots rays and may be sampled by a front facing surface or another probe (recursive irradiance)
 #define RTXGI_DDGI_PROBE_STATE_INACTIVE 1   // probe doesn't need to shoot rays, it isn't near a front facing surface
+// Active, but not classified since it was reset or scrolled in (2026-12-20). It is active wherever a state is read (the
+// checks compare with INACTIVE, or truncate to an int). Classification tells it from ACTIVE: a probe classified
+// active, traced from outside, that then finds itself inside geometry was overrun by a moving object, and keeps its
+// state; a new probe inside geometry goes inactive.
+#define RTXGI_DDGI_PROBE_STATE_NEW 0.5f
 
 // Volume movement types
 #define RTXGI_DDGI_VOLUME_MOVEMENT_TYPE_DEFAULT 0

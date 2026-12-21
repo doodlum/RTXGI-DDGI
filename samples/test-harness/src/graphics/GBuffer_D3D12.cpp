@@ -265,7 +265,7 @@ namespace Graphics
                     // The cluster LOD cut's one BVH (app.softwareClusters): its clusters' levels
                     CHECK(CreateSoftwareRayGenPSO(d3d, d3dResources, resources.shaders.rgs, file, L"DebugView", L"SWClusterCHS", L"SWClusterAHS", resources.shaders.miss.entryPoint,
                         8, 8, resources.debugCS[2], &resources.debugPSO[2],
-                        { { L"SW_CLUSTER_FLAT", L"1" }, { L"SWK_STATS", L"1" }, { L"SW_CLUSTER_BAKED", d3d.clusterBaked ? L"1" : L"0" }, { L"SW_CLUSTER_ALPHA", std::to_wstring(d3d.clusterAlpha) } }), "create the ray tracing cluster LOD single BVH debug view PSO!\n", log);
+                        { { L"SW_CLUSTER_FLAT", L"1" }, { L"SWK_STATS", L"1" }, { L"SW_CLUSTER_BAKED", d3d.clusterBaked ? L"1" : L"0" }, { L"SW_CLUSTER_ALPHA", std::to_wstring(d3d.clusterAlpha) }, { L"SW_VOXELS", d3d.softwareVoxels ? L"1" : L"0" }, { L"SW_VOXEL_OCC", getenv("RTXGI_SW_VOXEL_OCC") ? std::to_wstring(atoi(getenv("RTXGI_SW_VOXEL_OCC"))) : std::wstring(L"0") }, { L"SW_VOXEL_SPLAT_EDGES", getenv("RTXGI_SW_VOXEL_EDGES") ? std::to_wstring(atoi(getenv("RTXGI_SW_VOXEL_EDGES"))) : std::wstring(L"0") }, { L"SW_VOXEL_BRICK_GAUSS", getenv("RTXGI_SW_VOXEL_BGAUSS") ? std::to_wstring(atoi(getenv("RTXGI_SW_VOXEL_BGAUSS"))) : std::wstring(L"0") }, { L"SW_VOXEL_BRICK_GAUSS_SUB", getenv("RTXGI_SW_VOXEL_BGAUSS_SUB") ? std::to_wstring(atoi(getenv("RTXGI_SW_VOXEL_BGAUSS_SUB"))) : std::wstring(L"4") }, { L"SW_VOXEL_BRICK_GAUSS_MODE", getenv("RTXGI_SW_VOXEL_BGAUSS_MODE") ? std::to_wstring(atoi(getenv("RTXGI_SW_VOXEL_BGAUSS_MODE"))) : std::wstring(L"1") }, { L"SW_VOXEL_SPLAT", getenv("RTXGI_SW_VOXEL_SPLAT") ? std::to_wstring(atoi(getenv("RTXGI_SW_VOXEL_SPLAT"))) : std::wstring(L"0") }, { L"SW_VOXEL_CELLS", (getenv("RTXGI_SW_VOXEL_CELLS") && atoi(getenv("RTXGI_SW_VOXEL_CELLS")) != 0) ? L"1" : L"0" }, { L"SW_VOXEL_PLANES", (getenv("RTXGI_SW_VOXEL_PLANES") && atof(getenv("RTXGI_SW_VOXEL_PLANES")) > 0.0) ? L"1" : L"0" }, { L"SW_VOXEL_PLANE_HALF", getenv("RTXGI_SW_VOXEL_PLANES") ? std::to_wstring(atof(getenv("RTXGI_SW_VOXEL_PLANES"))) + L"f" : std::wstring(L"0.25f") } }), "create the ray tracing cluster LOD single BVH debug view PSO!\n", log);
                 }
 
             #ifdef GFX_NAME_OBJECTS
@@ -526,6 +526,7 @@ namespace Graphics
                     if (clusters && view == 4) mode = 7u;
                     if (clusters && view == 5) mode = 8u;
                     if (clusters && view == 6) mode = 9u;
+                    if (view == 7) mode = 10u;  // (the voxel hit's neighbours' AO, red where its sun micro shadow closes)
                     UINT nodes = d3dResources.swNodesIndex;
                     ID3D12PipelineState* pso = resources.debugPSO[0];
                     if (clusters) { pso = resources.debugPSO[2]; nodes = d3dResources.swClusterFlatNodesIndex; }

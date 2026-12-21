@@ -1,6 +1,6 @@
 /*
-* Bakes the ray tracing proxy's albedo into its vertices (SoftwareRT_D3D12.cpp, BakeSoftwareProxy): one thread
-* per proxy triangle, which has three vertices of its own. Run as a software ray generation shader
+* Bakes the ray tracing proxy's albedo into its vertices (SoftwareRT_D3D12.cpp, BakeSoftwareProxy): a group of 64
+* threads per proxy triangle (which has three vertices of its own), splitting its grid of points. Run as a software ray generation shader
 * (SoftwareRayGen.hlsl) on the full TinyBVH, with the probe rays' hit shaders (CHS_GI, AHS_GI).
 *
 * An opaque triangle is projected onto the scene's own surface: from an N x N grid of points on it, a short ray
@@ -71,9 +71,19 @@ float3 ProxyGridPoint(uint i, uint j, uint n = 8)
     return float3(1.f - u - v, u, v);
 }
 
+// A group of PROXY_BAKE_LANES threads per triangle (the PSO's group is 64 x 1): each lane takes every
+// PROXY_BAKE_LANES-th grid point, and the sums meet in groupshared memory. A thread per triangle made one large
+// triangle (32 x 32 points, two rays each, in a row) the whole dispatch's time: chunks of 3 to 52 ms of GPU at load.
+#define PROXY_BAKE_LANES 64u
+#define PROXY_BAKE_SUMS 25u // M (9), R (9), sum (3), emissive (3), hits
+groupshared float g_ProxyBakeSums[PROXY_BAKE_LANES][PROXY_BAKE_SUMS];
+
 void ProxyBake()
 {
-    const uint tri = DispatchRaysIndex().y * DispatchRaysDimensions().x + DispatchRaysIndex().x;
+    // (the dispatch is 1 deep: its constants' depth is the first row + 1, so a level is baked a chunk a frame; its
+    // width is PROXY_BAKE_LANES threads a triangle, so a whole group has one triangle and returns or not together)
+    const uint lane = DispatchRaysIndex().x % PROXY_BAKE_LANES;
+    const uint tri = (DispatchRaysIndex().y + DispatchRaysDimensions().z - 1u) * (DispatchRaysDimensions().x / PROXY_BAKE_LANES) + DispatchRaysIndex().x / PROXY_BAKE_LANES;
     uint bytes;
     ByteAddrBuffer[PROXY_LEVEL_BUFFERS(SW_LEVEL) + 1].GetDimensions(bytes);
     if (tri >= bytes / 12) return;
@@ -84,6 +94,7 @@ void ProxyBake()
 
     if ((v0.material & PROXY_ALPHA) != 0)
     {
+        if (lane != 0u) return; // (64 texture samples: one lane)
         // Opaque approximation: the albedo and coverage of the part that passes the alpha test
         float3 albedo = material.albedo;
         float coverage = 1.f;
@@ -136,10 +147,10 @@ void ProxyBake()
     float3 sum = 0.f;
     float3 emissiveSum = 0.f; // the full detail surface's emissive: its mean over the triangle, not fitted
     uint hits = 0;
-    [loop] for (uint i = 0; i < N; i++)
+    [loop] for (uint k = lane; k < N * N; k += PROXY_BAKE_LANES) // (this lane's share of the grid)
     {
-        [loop] for (uint j = 0; j < N; j++)
         {
+            const uint i = k / N, j = k % N;
             const float3 b = ProxyGridPoint(i, j, N);
             const float3 p = v0.position * b.x + v1.position * b.y + v2.position * b.z;
             float3 albedo = 0.f, emissive = 0.f;
@@ -186,6 +197,30 @@ void ProxyBake()
             hits++;
         }
     }
+
+    // The lanes' sums to lane 0, which fits the corners
+    [unroll] for (uint m = 0; m < 3; m++)
+    {
+        [unroll] for (uint c = 0; c < 3; c++) { g_ProxyBakeSums[lane][m * 3 + c] = M[m][c]; g_ProxyBakeSums[lane][9 + m * 3 + c] = R[m][c]; }
+        g_ProxyBakeSums[lane][18 + m] = sum[m];
+        g_ProxyBakeSums[lane][21 + m] = emissiveSum[m];
+    }
+    g_ProxyBakeSums[lane][24] = (float)hits;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0u) return;
+    M = 0.f; R[0] = R[1] = R[2] = 0.f; sum = 0.f; emissiveSum = 0.f;
+    float hitSum = 0.f;
+    [loop] for (uint l = 0; l < PROXY_BAKE_LANES; l++)
+    {
+        [unroll] for (uint m2 = 0; m2 < 3; m2++)
+        {
+            [unroll] for (uint c2 = 0; c2 < 3; c2++) { M[m2][c2] += g_ProxyBakeSums[l][m2 * 3 + c2]; R[m2][c2] += g_ProxyBakeSums[l][9 + m2 * 3 + c2]; }
+            sum[m2] += g_ProxyBakeSums[l][18 + m2];
+            emissiveSum[m2] += g_ProxyBakeSums[l][21 + m2];
+        }
+        hitSum += g_ProxyBakeSums[l][24];
+    }
+    hits = (uint)(hitSum + 0.5f);
 
     float3 corner[3];
     if (hits == 0)

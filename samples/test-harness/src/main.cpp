@@ -40,6 +40,8 @@ static std::string DeviceRemovedReason(Graphics::Globals& gfx)
 #if defined(API_D3D12)
     if (gfx.device)
     {
+        static bool reported = false;
+        if (!reported && FAILED(gfx.device->GetDeviceRemovedReason())) { reported = true; Graphics::D3D12::ReportDeviceRemoved(gfx); }
         char text[64];
         snprintf(text, sizeof(text), " (device removed reason 0x%08X)", static_cast<unsigned>(gfx.device->GetDeviceRemovedReason()));
         return text;
@@ -138,7 +140,14 @@ int Run(const std::vector<std::string>& arguments)
         log.close();
         return EXIT_FAILURE;
     }
+    // RTXGI_SRC=1: start with split radiance cascades as the GI method (the UI switches between it and DDGI)
+    if (const char* src = std::getenv("RTXGI_SRC")) config.ddgi.splitRC = std::atoi(src) != 0;
     log << "done.\n";
+    // RTXGI_SHOW_INDIRECT=1 (testing): only the indirect light shown, as the UI's "Show Indirect Lighting", so images
+    // of the two paths compare the probes' light without the screen's own direct light and shadows
+    if (const char* showIndirect = std::getenv("RTXGI_SHOW_INDIRECT")) config.ddgi.showIndirect = std::atoi(showIndirect) != 0;
+    // RTXGI_SHOW_PROBES=1 (testing): the probe visualization on, as the UI's "Probe Visualization"
+    if (const char* showProbes = std::getenv("RTXGI_SHOW_PROBES")) config.ddgi.showProbes = std::atoi(showProbes) != 0;
 
     // Create a window
     log << "Creating a window...";
@@ -154,6 +163,7 @@ int Run(const std::vector<std::string>& arguments)
     // Input
     log << "Initializing input system...";
     Inputs::Input input;
+    int seqIndex = -1; // RTXGI_SCREENSHOT_SEQ: the index of the shot taken this frame
     if(!Inputs::Initialize(gfx.window, input, config, scene))
     {
         log << "\nFailed to initialize input!";
@@ -245,11 +255,17 @@ int Run(const std::vector<std::string>& arguments)
     while(!glfwWindowShouldClose(gfx.window))
     {
         CPU_TIMESTAMP_BEGIN(frameStat);
+        // RTXGI_LOG_SLOW_FRAME=<ms>: a frame longer than that is logged by phase (to frame-slow.txt), for hunting hitches
+        static const double slowFrameMs = std::getenv("RTXGI_LOG_SLOW_FRAME") ? std::atof(std::getenv("RTXGI_LOG_SLOW_FRAME")) : 0.0;
+        std::chrono::high_resolution_clock::time_point phase[12]; ULONG64 cycles[12] = {}; int phases = 0;
+        const auto mark = [&]() { if (slowFrameMs > 0.0 && phases < 12) { QueryThreadCycleTime(GetCurrentThread(), &cycles[phases]); phase[phases++] = std::chrono::high_resolution_clock::now(); } };
+        mark();
 
         // Wait for the previous frame's GPU work to complete
         CPU_TIMESTAMP_BEGIN(waitStat);
         if (!Graphics::WaitForPrevGPUFrame(gfx)) { log << "GPU took too long to complete, device removed!"; break; }
         CPU_TIMESTAMP_ENDANDRESOLVE(waitStat);
+        mark();
 
         // Move to the next frame and reset the frame's command list
         CPU_TIMESTAMP_BEGIN(resetStat);
@@ -363,6 +379,48 @@ int Run(const std::vector<std::string>& arguments)
         }
 
         {
+            // RTXGI_CAMERA_POSE="<x> <y> <z> <yaw> <pitch>": the camera put there on the first frame (testing: a view from the
+            // log's "camera 0 at" lines)
+            static bool posed = false;
+            static const char* pose = std::getenv("RTXGI_CAMERA_POSE");
+            float px = 0.f, py = 0.f, pz = 0.f, pyaw = 0.f, ppitch = 0.f;
+            if (!posed && pose && sscanf(pose, "%f %f %f %f %f", &px, &py, &pz, &pyaw, &ppitch) == 5)
+            {
+                Scenes::Camera& camera = scene.cameras[scene.activeCamera];
+                camera.data.position = { px, py, pz };
+                camera.yaw = pyaw;
+                camera.pitch = ppitch;
+                Scenes::UpdateCamera(camera);
+                posed = true;
+            }
+        }
+
+        {
+            // RTXGI_LIGHT_STEP="<frame> <scale>": the sun's power scaled at that frame (testing: how fast the indirect light follows)
+            static const char* step = std::getenv("RTXGI_LIGHT_STEP");
+            uint32_t at = 0; float scale = 1.f;
+            if (step && sscanf(step, "%u %f", &at, &scale) == 2 && gfx.frameCounter == at && !scene.lights.empty())
+            {
+                scene.lights[0].data.power *= scale;
+                scene.lights[0].dirty = true;
+            }
+        }
+
+        {
+            // RTXGI_CAMERA_SPIN="<frame> <frames> <degrees>": the camera turns (yaw) that many degrees a frame for that many
+            // frames from that frame (testing: a fast turn's newly seen surfaces)
+            static const char* spin = std::getenv("RTXGI_CAMERA_SPIN");
+            unsigned from = 0, count = 0; float degrees = 0.f;
+            if (spin && sscanf(spin, "%u %u %f", &from, &count, &degrees) == 3 && gfx.frameCounter >= from && gfx.frameCounter < from + count)
+            {
+                Scenes::Camera& camera = scene.cameras[scene.activeCamera];
+                camera.yaw += degrees;
+                if (camera.yaw >= 360.f) camera.yaw -= 360.f;
+                Scenes::UpdateCamera(camera);
+            }
+        }
+
+        {
             // RTXGI_CAMERA_JUMP="<frame> <metres>": the camera teleports along x at that frame, and back 200 frames later (testing)
             static const char* jumpAt = std::getenv("RTXGI_CAMERA_JUMP");
             unsigned frame = 0; float metres = 0.f;
@@ -381,9 +439,11 @@ int Run(const std::vector<std::string>& arguments)
         }
 
         // Update the simulation / constant buffers
+        mark();
         CPU_TIMESTAMP_BEGIN(updateStat);
         Graphics::Update(gfx, gfxResources, config, scene);
         CPU_TIMESTAMP_ENDANDRESOLVE(updateStat);
+        mark();
 
         if(config.app.renderMode == ERenderMode::PATH_TRACE)
         {
@@ -395,6 +455,7 @@ int Run(const std::vector<std::string>& arguments)
             // GBuffer
             Graphics::GBuffer::Update(gfx, gfxResources, gbuffer, config);
             Graphics::GBuffer::Execute(gfx, gfxResources, gbuffer);
+            mark();
 
             // RTXGI: DDGI
             {
@@ -404,9 +465,15 @@ int Run(const std::vector<std::string>& arguments)
                 // (for testing how the cascades take scrolling)
                 static const char* sway = std::getenv("RTXGI_ANCHOR_SWAY");
                 if (sway && std::atoi(sway) > 0) config.ddgi.cascadeAnchor.x += 6.f * std::sin(6.2831853f * gfx.frameNumber / std::atoi(sway));
+                // The moving instances, for the probe schedule (the probes around them are traced every frame) and the
+                // volumes' convergence (a volume with one moving in it keeps updating)
+                config.ddgi.movingBounds.clear();
+                for (const Scenes::MeshInstance& instance : scene.instances)
+                    if (instance.dynamic && instance.moving) config.ddgi.movingBounds.push_back(instance.boundingBox);
             }
             Graphics::DDGI::Update(gfx, gfxResources, ddgi, config);
             Graphics::DDGI::Execute(gfx, gfxResources, ddgi);
+            mark();
 
             // RTXGI: DDGI Visualizations
             Graphics::DDGI::Visualizations::Update(gfx, gfxResources, ddgiVis, config);
@@ -426,6 +493,7 @@ int Run(const std::vector<std::string>& arguments)
         Graphics::UI::Update(gfx, ui, config, input, scene, ddgi.volumes, perf);
         Graphics::UI::Execute(gfx, gfxResources, ui, config);
         CPU_TIMESTAMP_ENDANDRESOLVE(perf.cpuTimes[Instrumentation::EStatIndex::UI]);
+        mark();
 
         // GPU Timestamps
         CPU_TIMESTAMP_BEGIN(timestampEndStat);
@@ -439,12 +507,22 @@ int Run(const std::vector<std::string>& arguments)
         CPU_TIMESTAMP_BEGIN(submitStat);
         if (!Graphics::SubmitCmdList(gfx)) { log << "\nMain loop: Graphics::SubmitCmdList failed" << DeviceRemovedReason(gfx); break; }
         CPU_TIMESTAMP_ENDANDRESOLVE(submitStat);
+        mark();
 
         // Present
         CPU_TIMESTAMP_BEGIN(presentStat);
         if (!Graphics::Present(gfx)) continue;
         CPU_TIMESTAMP_ENDANDRESOLVE(presentStat);
         CPU_TIMESTAMP_ENDANDRESOLVE(frameStat); // end of frame
+        mark();
+        if (slowFrameMs > 0.0 && phases >= 2 && std::chrono::duration<double, std::milli>(phase[phases - 1] - phase[0]).count() > slowFrameMs)
+        {
+            // (with the DDGI path: wait, misc, update, gbuffer, ddgi, rest + UI, timestamps + submit, present)
+            static std::ofstream slowFrames("frame-slow.txt");
+            slowFrames << "frame " << gfx.frameNumber << ": " << std::chrono::duration<double, std::milli>(phase[phases - 1] - phase[0]).count() << " ms:";
+            for (int p = 1; p < phases; p++) slowFrames << " " << std::chrono::duration<double, std::milli>(phase[p] - phase[p - 1]).count() << "/" << (cycles[p] - cycles[p - 1]) / 1000000ull << "M";
+            slowFrames << "\n" << std::flush;
+        }
 
         // Handle window resize events
         if (Windows::GetWindowEvent() == Windows::EWindowEvent::RESIZE)
@@ -503,22 +581,36 @@ int Run(const std::vector<std::string>& arguments)
                 unsigned frame = 0; float error = 0.f;
                 if (sscanf(clusterErrorAt, "%u %f", &frame, &error) == 2 && gfx.frameNumber == frame) gfx.clusterError = error;
             }
+            seqIndex = -1;
             static const char* shotFrame = std::getenv("RTXGI_SCREENSHOT_FRAME");
             if (shotFrame && gfx.frameNumber == static_cast<uint32_t>(std::atoi(shotFrame))) input.event = Inputs::EInputEvent::SCREENSHOT;
             // RTXGI_SCREENSHOT_AB=<n>: an A/B within one run: a screenshot at n (kept as R-BackBuffer-A.png), then the
             // proxy toggled, and another 600 frames later
-            // RTXGI_SCREENSHOT_SEQ="<first> <step> <count>": screenshots kept as R-BackBuffer-<i>.png
+            // RTXGI_SCREENSHOT_SEQ="<first> <step> <count>": screenshots kept as R-BackBuffer-<i>.png (renamed as soon as
+            // written, below, so a step of 1 keeps every frame)
+            // RTXGI_SAVE_IMAGES=<frame>: the intermediate images (G-buffer, DDGI volume textures) written at that frame, as F2
+            static const char* saveImagesAt = std::getenv("RTXGI_SAVE_IMAGES");
+            if (saveImagesAt && static_cast<int>(gfx.frameNumber) == std::atoi(saveImagesAt)) input.event = Inputs::EInputEvent::SAVE_IMAGES;
             static const char* seq = std::getenv("RTXGI_SCREENSHOT_SEQ");
             if (seq)
             {
-                int first = 0, step = 1, count = 0;
-                sscanf(seq, "%d %d %d", &first, &step, &count);
+                // (several runs, comma separated, numbered on from each other: "500 1 30,552 8 40")
                 const int f = static_cast<int>(gfx.frameNumber);
-                if (f >= first && (f - first) % step == 0 && (f - first) / step < count) input.event = Inputs::EInputEvent::SCREENSHOT;
-                if (f > first + 1 && (f - first - 2) % step == 0 && (f - first - 2) / step < count)
+                int base = 0;
+                for (const char* p = seq; p && *p; )
                 {
-                    const std::string dir = config.scene.screenshotPath;
-                    std::rename((dir + "/R-BackBuffer.png").c_str(), (dir + "/R-BackBuffer-" + std::to_string((f - first - 2) / step) + ".png").c_str());
+                    int first = 0, step = 1, count = 0;
+                    if (sscanf(p, "%d %d %d", &first, &step, &count) != 3) break;
+                    step = (std::max)(step, 1);
+                    if (f >= first && (f - first) % step == 0 && (f - first) / step < count)
+                    {
+                        input.event = Inputs::EInputEvent::SCREENSHOT;
+                        seqIndex = base + (f - first) / step;
+                        break;
+                    }
+                    base += count;
+                    p = strchr(p, ',');
+                    if (p) p++;
                 }
             }
             static const char* abFrame = std::getenv("RTXGI_SCREENSHOT_AB");
@@ -538,6 +630,13 @@ int Run(const std::vector<std::string>& arguments)
         {
             StoreImages(input.event, config, gfx, gfxResources, rtao, ddgi);
         }
+        if (seqIndex >= 0)
+        {
+            const std::string dir = config.scene.screenshotPath;
+            std::remove((dir + "/R-BackBuffer-" + std::to_string(seqIndex) + ".png").c_str());
+            std::rename((dir + "/R-BackBuffer.png").c_str(), (dir + "/R-BackBuffer-" + std::to_string(seqIndex) + ".png").c_str());
+            seqIndex = -1;
+        }
 
         // The slowest frame since the log's last line
         static double frameWindowMaxMs = 0.0;
@@ -556,10 +655,21 @@ int Run(const std::vector<std::string>& arguments)
         for (size_t s = 0; s < perf.gpuTimes.size(); s++) gpuWindowSum[s] += perf.gpuTimes[s] ? perf.gpuTimes[s]->elapsed : 0.0;
         gpuWindowCount++;
 
+        // RTXGI_LOG_FIRST_FRAMES=N: each of the first N frames' GPU times on a line of its own (the load frames' spikes)
+        static const int logFirst = std::getenv("RTXGI_LOG_FIRST_FRAMES") ? std::atoi(std::getenv("RTXGI_LOG_FIRST_FRAMES")) : 0;
+        if (static_cast<int>(gfx.frameCounter) <= logFirst)
+        {
+            log << "\nFirst frame " << gfx.frameCounter << ": GPU ms";
+            for (size_t s = 0; s < perf.gpuTimes.size(); s++)
+                if (perf.gpuTimes[s] && perf.gpuTimes[s]->elapsed > 0.5) log << " [" << perf.gpuTimes[s]->name << "=" << perf.gpuTimes[s]->elapsed << "]";
+            log << std::flush;
+        }
+
         // The frame time, in the log every 100 frames (the UI's average), for comparing runs without the window
         if (gfx.frameCounter % 100 == 0)
         {
             log << "\nFrame " << gfx.frameCounter << ": " << 1000.f / ImGui::GetIO().Framerate << " ms/frame";
+            { const Scenes::Camera& cam = scene.cameras[scene.activeCamera]; log << ", camera " << scene.activeCamera << " at " << cam.data.position.x << " " << cam.data.position.y << " " << cam.data.position.z << " yaw " << cam.yaw << " pitch " << cam.pitch; }
             log << ", GPU ms";
             for (size_t s = 0; s < perf.gpuTimes.size(); s++)
             {
@@ -570,18 +680,55 @@ int Run(const std::vector<std::string>& arguments)
                 gpuWindowSum[s] = 0.0;
             }
             gpuWindowCount = 0;
+            if (gfxResources.swRayStatsWindow[5] > 0)
+            {
+                // RTXGI_SW_STATS: the probe trace's work, per frame and per trace (probe and shadow rays)
+                const uint64_t* w = gfxResources.swRayStatsWindow;
+                const double frames = static_cast<double>(w[5]), traces = static_cast<double>((std::max)(w[0], 1ull));
+                log << ", SW stats per frame: " << gfxResources.swRayStatsRays / frames << " probe rays, " << w[0] / frames << " traces; per trace: "
+                    << w[1] / traces << " nodes, " << w[2] / traces << " triangles, " << w[3] / traces << " BVH entries, " << w[4] / traces << " top level nodes";
+                for (int k = 0; k < 6; k++) gfxResources.swRayStatsWindow[k] = 0;
+                gfxResources.swRayStatsRays = 0;
+            }
+            if (gfxResources.swSrcWindow[7] > 0)
+            {
+                // RTXGI_SRC=1: split radiance cascades' probes (SplitRC.hlsl), per frame
+                const uint64_t* w = gfxResources.swSrcWindow;
+                log << ", SRC live probes per cascade:";
+                for (int k = 1; k < 7; k++) if (w[k] > 0) log << " " << w[k] / w[7];
+                log << ", failed inserts " << w[0] / w[7];
+                for (int k = 0; k < 8; k++) gfxResources.swSrcWindow[k] = 0;
+            }
+            if (gfxResources.swC0Window[19] > 0)
+            {
+                // RTXGI_SW_C0_TEST=3 (7: and the triangles): cascade 0's rays, sweep against march (ProbeTraceRGS.hlsl's C0Compare)
+                const uint64_t* w = gfxResources.swC0Window;
+                const double rays = static_cast<double>((std::max)(w[0], 1ull));
+                log << ", C0 rays per frame: " << w[0] / w[19] << ", both miss " << 100.0 * w[1] / rays << "%, agree " << 100.0 * w[2] / rays
+                    << "%, sweep only " << 100.0 * w[3] / rays << "%, march only " << 100.0 * w[4] / rays << "%, sweep nearer " << 100.0 * w[5] / rays << "%, sweep farther " << 100.0 * w[6] / rays << "%";
+                if (w[8] > 0)
+                {
+                    const double hits = static_cast<double>(w[8]), apart = static_cast<double>((std::max)(w[11] + w[12], 1ull));
+                    log << "; vs triangles (" << 100.0 * hits / rays << "% hit): mean error sweep " << w[9] / hits / 4.0 << " march " << w[10] / hits / 4.0
+                        << " voxels, within a voxel sweep " << 100.0 * w[17] / hits << "% march " << 100.0 * w[18] / hits << "%, where apart closer sweep "
+                        << 100.0 * w[11] / apart << "% march " << 100.0 * w[12] / apart << "%, false hit sweep " << 100.0 * w[13] / rays << "% march "
+                        << 100.0 * w[14] / rays << "%, missed hit sweep " << 100.0 * w[15] / hits << "% march " << 100.0 * w[16] / hits << "%";
+                }
+                for (int k = 0; k < 20; k++) gfxResources.swC0Window[k] = 0;
+            }
+            // Frame times over the window, every path (hardware included, for comparison)
+            if (frameWindowMs.size() >= 10)
+            {
+                // (the frame that wrote the log's last line is the first here, and the slowest in most windows)
+                std::vector<double> sorted(frameWindowMs.begin() + 1, frameWindowMs.end());
+                std::sort(sorted.begin(), sorted.end());
+                log << ", frames p50 " << sorted[sorted.size() / 2] << " p95 " << sorted[sorted.size() * 95 / 100] << " p99 " << sorted[sorted.size() * 99 / 100] << " max " << sorted.back() << " ms";
+            }
             if (gfx.softwareRT && gfx.softwareClusters)
             {
                 log << ", cluster LOD cut of " << gfxResources.swClusterLeaves << " clusters, " << gfxResources.swClusterFlatTris << " tris in " << gfxResources.swClusterCells.size() << " cells (last snapshot: " << gfxResources.swClusterCellsBuilt << " rebuilt, " << gfxResources.swClusterFlatMs << " ms)";
                 log << ", window: " << gfxResources.swClusterWinSnapshots << " snapshots, " << gfxResources.swClusterWinCells << " cells rebuilt, slowest " << gfxResources.swClusterWinMaxMs << " ms, "
                     << gfxResources.swClusterWinBytes / 1024 << " KiB copied, slowest apply " << gfxResources.swClusterWinApplyMaxMs << " ms, slowest frame " << frameWindowMaxMs << " ms";
-                if (frameWindowMs.size() >= 10)
-                {
-                    // (the frame that wrote the log's last line is the first here, and the slowest in most windows)
-                    std::vector<double> sorted(frameWindowMs.begin() + 1, frameWindowMs.end());
-                    std::sort(sorted.begin(), sorted.end());
-                    log << ", frames p50 " << sorted[sorted.size() / 2] << " p95 " << sorted[sorted.size() * 95 / 100] << " p99 " << sorted[sorted.size() * 99 / 100] << " max " << sorted.back() << " ms";
-                }
                 if (gfxResources.swFrameCpuCount > 1)
                     log << ", frame thread mean " << gfxResources.swFrameCpuSumMs / gfxResources.swFrameCpuCount << " max " << gfxResources.swFrameCpuMaxMs << " ms";
                 gfxResources.swFrameCpuMaxMs = gfxResources.swFrameCpuSumMs = 0.0; gfxResources.swFrameCpuCount = 0;
@@ -596,11 +743,13 @@ int Run(const std::vector<std::string>& arguments)
                 gfxResources.swClusterWinSnapshots = gfxResources.swClusterWinCells = 0; gfxResources.swClusterWinBytes = 0;
                 gfxResources.swClusterWinMaxMs = gfxResources.swClusterWinApplyMaxMs = 0.0;
             }
+            if (gfx.softwareRT && gfx.softwareVoxels) { log << ", voxel clipmap: " << gfxResources.swVoxelBuilds << " level builds"; gfxResources.swVoxelBuilds = 0; }
             frameWindowMaxMs = 0.0;
             frameWindowMs.clear();
             if (gfx.softwareRT && gfx.instCount) log << ", " << gfx.instCount << " instances (" << gfx.instCulled << " culled), top level " << gfx.instTopMs << " ms, static build " << gfx.instStaticMs << " ms";
-            if (config.ddgi.acProbeUpdates) log << ", AC probes: " << ddgi.acCounts[0] << " new, " << ddgi.acCounts[1] << " traced, " << ddgi.acCounts[2] << " relit";
+            if (config.ddgi.acProbeUpdates) log << ", AC probes: " << ddgi.acCounts[0] << " new, " << ddgi.acCounts[1] << " traced (" << ddgi.acDynamic << " near moving objects), " << ddgi.acCounts[2] << " relit";
             if (config.ddgi.acProbeUpdates) { log << " (" << ddgi.acNewWindow << " new probe traces since the last line, " << ddgi.worldChanges << " world changes)"; ddgi.acNewWindow = 0; }
+            if (ddgi.insideOn && ddgi.insideFrames) { log << ", probes inside moving objects (finest volume): " << (double)ddgi.insideActive / ddgi.insideFrames << " active and " << (double)ddgi.insideInactive / ddgi.insideFrames << " inactive a frame, at most " << ddgi.insideActiveMax << " active; a frame " << (double)ddgi.insideMoved / ddgi.insideFrames << " moved, " << (double)ddgi.insideReversed / ddgi.insideFrames << " moved back, " << (double)ddgi.insideFlipped / ddgi.insideFrames << " changed state"; log << "; all probes: " << (double)ddgi.allInactive / ddgi.insideFrames << " inactive, mean relocation " << ddgi.allOffset / ddgi.insideFrames / 2048.0 << " m"; ddgi.allInactive = 0; ddgi.allOffset = 0.0; ddgi.insideMoved = ddgi.insideReversed = ddgi.insideFlipped = 0; ddgi.insideFrames = ddgi.insideActive = ddgi.insideInactive = 0; ddgi.insideActiveMax = 0; }
             log << std::flush;
         }
 

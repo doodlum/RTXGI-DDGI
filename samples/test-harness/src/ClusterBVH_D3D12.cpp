@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <future>
 #include <vector>
 
@@ -98,7 +99,7 @@ namespace Graphics
         typedef std::vector<ClusterStaticInstance> ClusterStatics;
         static std::shared_ptr<ClusterStatics> g_clusterStatics = std::make_shared<ClusterStatics>(); // (a snapshot in flight shares it: copied before it is changed)
         static std::ofstream* g_clusterLog = nullptr;
-        static bool g_clusterWait = false;          // the next snapshot is waited for (a camera jump)
+        static UINT g_clusterJumpFrame = ~0u;       // a camera jump's frame, until a snapshot started since is applied (~0u: none)
         static UINT g_clusterApplyCount = 0;
         static std::vector<UINT> g_clusterWorkerCulled; // the snapshot worker's alone: per instance, its version + 1 if the last snapshot culled it
         static std::vector<UINT> g_clusterCulledMark;   // the frame thread's: the same per instance, as of the snapshots applied
@@ -126,6 +127,8 @@ namespace Graphics
             // is now culled; 0 when no longer). cullFull: every culled one is listed (the earlier marks are void).
             std::vector<std::pair<UINT, UINT>> cullChanges;
             bool cullFull = false;
+            UINT budgetCulled = 0; // instances culled for the cut to fit the arena
+            UINT splits = 0;   // grid cells split for holding too much of the cut (ClusterCellKey)
             UINT deferred = 0; // cells left as they are for now, though an instance in them changed (they were built too recently)
             double ms = 0.0, selectMs = 0.0;
         };
@@ -174,7 +177,10 @@ namespace Graphics
         static std::unordered_map<uint64_t, ClusterCellLive> g_clusterCells;
         static ClusterArena g_clusterArena[2];                     // nodes, triangle float4s
         static std::vector<std::array<UINT, 4>> g_clusterFreeLater; // ranges of cells replaced by the last snapshot: free once the next one is copied
-        static std::vector<ID3D12Resource*> g_clusterUploads;      // the last snapshots' upload buffers
+        // The snapshots' upload buffers, kept mapped and reused once the GPU is past the frame that last copied from one:
+        // making one for each snapshot (a committed resource, a fresh mapping) cost the frame thread a millisecond or two
+        struct ClusterUpload { ID3D12Resource* buffer = nullptr; UINT64 size = 0; UINT8* ptr = nullptr; UINT frame = 0; };
+        static std::vector<ClusterUpload> g_clusterUploads;
         static float g_clusterFlatCamera[3] = { 1e30f, 1e30f, 1e30f };
         static float g_clusterFlatThreshold = -1.f, g_clusterFlatCull = -1.f;
         static float g_clusterCellSize = 16.f;
@@ -558,7 +564,7 @@ namespace Graphics
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return false;
                 CreateRawSRV(d3d, resources, resources.swClusterAttr, resources.swFixedSlot + 3);
                 resources.swClusterAttrTris = numTris;
-                resources.swClusterAttrBaked = false;
+                resources.swClusterAttrBaked = false; resources.swClusterAttrRow = 0;
             }
             // The cells' arena: nodes (5 float4s each; a quarter of a node per triangle), triangles (3 float4s each, half as many again for those the
             // spatial splits put in two leaves)
@@ -604,13 +610,18 @@ namespace Graphics
             return true;
         }
 
-        // The grid's cells are centred on the multiples of cellSize
-        static uint64_t ClusterCellKey(const float p[3], float cellSize)
+        // The grid's cells are centred on the multiples of cellSize. A cell holding more of the cut than the arena can
+        // spare splits into the 8 of the next level (half the size), up to CLUSTER_CELL_LEVELS - 1 times: the level
+        // is in the key's bits 60 to 62, each axis in 20 bits below
+        static const int CLUSTER_CELL_LEVELS = 8;
+        static uint64_t ClusterCellKey(const float p[3], float cellSize, int level)
         {
-            uint64_t key = 0;
-            for (int a = 0; a < 3; a++) key = (key << 21) | (static_cast<uint64_t>(static_cast<int64_t>(std::floor(p[a] / cellSize + 0.5f)) + (1 << 20)) & 0x1FFFFFu);
+            uint64_t key = static_cast<uint64_t>(level) << 60;
+            const float size = cellSize / static_cast<float>(1 << level);
+            for (int a = 0; a < 3; a++) key |= ((static_cast<uint64_t>(static_cast<int64_t>(std::floor(p[a] / size + 0.5f)) + (1 << 19)) & 0xFFFFFu) << (40 - 20 * a));
             return key;
         }
+        static std::unordered_set<uint64_t> g_clusterSplit; // the cells the last snapshot split (worker side: one snapshot at a time)
 
         // A cell of one large instance (CLUSTER_CELL_OWN | its slot): its BVH is in the instance's object space, where
         // its walls are as its artist laid them (mostly along the axes) however the instance is turned in the world
@@ -667,6 +678,11 @@ namespace Graphics
             if (build.numTris == 0) { build.removed = true; return; }
             if (build.numTris == 1) { for (int k = 0; k < 3; k++) positions.push_back(positions[k]); ids.insert(ids.end(), { ids[0], ids[1], ids[2] }); }
             tinybvh::BVH8_CWBVH tree;
+            // On this thread only. With tinybvh's pool (a thread per core) each build filled every core, and the frame and
+            // the driver waited: hitches of 2 to 4 times the frame while moving, at any thread priority. The cells build
+            // side by side on the snapshot's workers instead, which leaves cores free; a full rebuild of a few large
+            // cells takes longer (d-20k: about 240 ms in the background against 70), which the probes' own settling hides.
+            tree.settings.enableThreading = false;
             // Spatial splits: the simplified triangles are large. RTXGI_CLUSTER_BUILD=quick (measurement): the binned build.
             static const bool quick = std::getenv("RTXGI_CLUSTER_BUILD") && std::string(std::getenv("RTXGI_CLUSTER_BUILD")) == "quick";
             if (quick) tree.Build(positions.data(), static_cast<UINT>(ids.size() / 3));
@@ -688,8 +704,18 @@ namespace Graphics
 
         // Runs on a worker thread (and starts more for the cells): reads only g_clusterCPU (unchanged once built) and
         // its arguments. previous: every live cell's hash.
-        static ClusterSnapshot BuildClusterSnapshot(std::array<float, 3> camera, float threshold, float cullSize, float cellSize, float ownSize, std::unordered_map<uint64_t, ClusterCellPrev> previous, bool cullResync, std::shared_ptr<const ClusterStatics> list)
+        // The snapshot and its cell builds run below the frame's priority: they are background work, and at the same
+        // priority up to six of them took cores from the render and driver threads (frames 2 to 4 ms longer while moving)
+        struct ClusterBackgroundPriority
         {
+            int before = THREAD_PRIORITY_NORMAL;
+            ClusterBackgroundPriority() { before = GetThreadPriority(GetCurrentThread()); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+            ~ClusterBackgroundPriority() { SetThreadPriority(GetCurrentThread(), before); }
+        };
+
+        static ClusterSnapshot BuildClusterSnapshot(std::array<float, 3> camera, float threshold, float cullSize, float cellSize, float ownSize, UINT cellMaxTris, UINT64 cutMaxTris, std::unordered_map<uint64_t, ClusterCellPrev> previous, bool cullResync, std::shared_ptr<const ClusterStatics> list)
+        {
+            const ClusterBackgroundPriority background;
             const auto start = std::chrono::high_resolution_clock::now();
             const ClusterCPU& cpu = g_clusterCPU;
             ClusterSnapshot snapshot;
@@ -711,50 +737,147 @@ namespace Graphics
             if (cullResync) g_clusterWorkerCulled.clear();
             snapshot.cullFull = cullResync;
             if (g_clusterWorkerCulled.size() < statics.size()) g_clusterWorkerCulled.resize(statics.size(), 0u);
+            // The instances in the cut: each its clusters' indices in cut [first, first + count) and their triangles
+            struct Placed { UINT s, first, count, tris, levels; float size; }; // size: its radius over its distance
+            std::vector<Placed> placed;
+            std::vector<UINT> cut;
             for (UINT s = 0; s < static_cast<UINT>(statics.size()); s++)
             {
                 const ClusterStaticInstance& si = statics[s];
                 bool cull = false;
+                float d2 = 0.f;
                 if (si.active)
                 {
-                    float d2 = 0.f;
                     for (int a = 0; a < 3; a++) { const float d = (std::max)((std::max)(si.lo[a] - camera[a], camera[a] - si.hi[a]), 0.f); d2 += d * d; }
                     // Too small to matter from here (its bounds' radius over its distance). Lights stay.
                     cull = !si.emissive && si.radius < cullSize * (std::max)(std::sqrt(d2), 0.01f);
                 }
-                // The frame thread is told of the changes: a culled instance is not looked at again until it changes
-                const UINT mark = cull ? si.version + 1u : 0u;
-                if (g_clusterWorkerCulled[s] != mark) { g_clusterWorkerCulled[s] = mark; snapshot.cullChanges.push_back({ s, mark }); }
+                // The frame thread is told of the changes: a culled instance is not looked at again until it changes.
+                // (One in the cut is marked below, once the cut is known to fit.)
+                if (!si.active || cull)
+                {
+                    const UINT mark = cull ? si.version + 1u : 0u;
+                    if (g_clusterWorkerCulled[s] != mark) { g_clusterWorkerCulled[s] = mark; snapshot.cullChanges.push_back({ s, mark }); }
+                }
                 if (!si.active) continue;
                 if (cull) { snapshot.culled++; continue; }
-                // A large instance has a BVH of its own, in its object space. A small one is whole in the grid cell its
-                // centre is in (cells then overlap by no more than a small instance), merged with its neighbours: a
-                // ray then walks one tree for the clutter of a region, not one per object.
-                const bool own = 2.f * si.radius >= ownSize;
-                const float centre[3] = { 0.5f * (si.lo[0] + si.hi[0]), 0.5f * (si.lo[1] + si.hi[1]), 0.5f * (si.lo[2] + si.hi[2]) };
-                const uint64_t cellKey = own ? (CLUSTER_CELL_OWN | s) : ClusterCellKey(centre, cellSize);
-                std::vector<uint64_t>* wholeList = &lists[cellKey];
-                CellMembers& cell = members[cellKey];
-                uint64_t& mix = si.hasBlas ? cell.lazy : cell.urgent;
-                mix = (mix ^ ((static_cast<uint64_t>(s) << 32) | si.version)) * 1099511628211ull;
-                cell.list.push_back({ s, si.version });
+                // Its part of the cut
+                Placed p = { s, static_cast<UINT>(cut.size()), 0, 0, 0u, si.emissive ? 1e30f : si.radius / (std::max)(std::sqrt(d2), 0.01f) };
                 for (UINT k = 0; k < si.count; k++)
                 {
                     const ClusterRecord& r = cpu.records[si.firstCluster + k];
                     const bool coarserTooCoarse = r.groupError >= 1e29f || projected(si, r.groupSphere, r.groupError) > threshold;
                     const bool finerNotNeeded = r.refinedError < 0.f || projected(si, r.refinedSphere, r.refinedError) <= threshold;
                     if (!(coarserTooCoarse && finerNotNeeded)) continue;
-                    wholeList->push_back((static_cast<uint64_t>(s) << 32) | k);
-                    snapshot.clusters++;
-                    snapshot.levelSum += r.level;
+                    cut.push_back(k);
+                    p.tris += cpu.clusterTris[si.firstCluster + k];
+                    p.levels += r.level;
                 }
+                p.count = static_cast<UINT>(cut.size()) - p.first;
+                placed.push_back(p);
+            }
+            // More of the cut than the arena can hold (cutMaxTris: room left for the cells being rebuilt to sit beside
+            // their last builds): the instances that look smallest from here are culled until it fits, as those too
+            // small to matter are. Dense clutter then thins from the far and small end, and what stays is all in cells,
+            // not in the top level by the thousand as the instances of cells that never fit.
+            {
+                UINT64 total = 0;
+                for (const Placed& p : placed) total += p.tris;
+                if (total > cutMaxTris)
+                {
+                    std::sort(placed.begin(), placed.end(), [](const Placed& x, const Placed& y) { return x.size > y.size; });
+                    // Each that still fits is kept, not only a prefix; the largest on screen and every emissive one (size
+                    // 1e30) are kept even past the budget, so one oversized mesh cannot leave nothing traced.
+                    UINT64 kept = 0; size_t keep = 0;
+                    for (size_t i = 0; i < placed.size(); i++)
+                    {
+                        if (i == 0 || placed[i].size >= 1e30f || kept + placed[i].tris <= cutMaxTris)
+                        {
+                            kept += placed[i].tris;
+                            std::swap(placed[keep++], placed[i]);
+                        }
+                    }
+                    for (size_t i = keep; i < placed.size(); i++)
+                    {
+                        const UINT s = placed[i].s, mark = statics[s].version + 1u;
+                        if (g_clusterWorkerCulled[s] != mark) { g_clusterWorkerCulled[s] = mark; snapshot.cullChanges.push_back({ s, mark }); }
+                    }
+                    snapshot.culled += static_cast<UINT>(placed.size() - keep);
+                    snapshot.budgetCulled = static_cast<UINT>(placed.size() - keep);
+                    placed.resize(keep);
+                    // (back in slot order: the cells' hashes follow the order their instances are listed in)
+                    std::sort(placed.begin(), placed.end(), [](const Placed& x, const Placed& y) { return x.s < y.s; });
+                }
+                for (const Placed& p : placed)
+                {
+                    if (g_clusterWorkerCulled[p.s] != 0u) { g_clusterWorkerCulled[p.s] = 0u; snapshot.cullChanges.push_back({ p.s, 0u }); }
+                    snapshot.clusters += p.count;
+                    snapshot.levelSum += p.levels;
+                }
+            }            // Its cell. A large instance has a BVH of its own, in its object space. A small one is whole in the grid
+            // cell its centre is in (cells then overlap by no more than a small instance), merged with its neighbours:
+            // a ray then walks one tree for the clutter of a region, not one per object. A cell with more of the cut
+            // than cellMaxTris splits (and stays split until under a quarter of that, so that a level of detail
+            // change at the limit does not rebuild it back and forth): dense clutter is many cells the arena can take
+            // one at a time, nearest first, not one it can never take.
+            std::vector<uint64_t> keyOf(placed.size(), 0);
+            {
+                std::vector<UINT> pending;
+                for (UINT i = 0; i < static_cast<UINT>(placed.size()); i++)
+                {
+                    const ClusterStaticInstance& si = statics[placed[i].s];
+                    if (2.f * si.radius >= ownSize) keyOf[i] = CLUSTER_CELL_OWN | placed[i].s;
+                    else pending.push_back(i);
+                }
+                std::unordered_set<uint64_t> split;
+                std::unordered_map<uint64_t, UINT> tris;
+                for (int level = 0; level < CLUSTER_CELL_LEVELS && !pending.empty(); level++)
+                {
+                    tris.clear();
+                    for (UINT i : pending)
+                    {
+                        const ClusterStaticInstance& si = statics[placed[i].s];
+                        const float centre[3] = { 0.5f * (si.lo[0] + si.hi[0]), 0.5f * (si.lo[1] + si.hi[1]), 0.5f * (si.lo[2] + si.hi[2]) };
+                        keyOf[i] = ClusterCellKey(centre, cellSize, level);
+                        tris[keyOf[i]] += placed[i].tris;
+                    }
+                    std::vector<UINT> next;
+                    for (UINT i : pending)
+                    {
+                        const UINT t = tris[keyOf[i]];
+                        const bool over = t > cellMaxTris || (t > cellMaxTris / 4 && g_clusterSplit.count(keyOf[i]) != 0);
+                        if (level + 1 < CLUSTER_CELL_LEVELS && over) { split.insert(keyOf[i]); next.push_back(i); }
+                    }
+                    pending.swap(next);
+                }
+                snapshot.splits = static_cast<UINT>(split.size());
+                g_clusterSplit.swap(split);
+            }
+            std::unordered_map<uint64_t, float> nearest; // per cell: its nearest instance's distance from the camera, squared
+            for (UINT i = 0; i < static_cast<UINT>(placed.size()); i++)
+            {
+                const Placed& p = placed[i];
+                const ClusterStaticInstance& si = statics[p.s];
+                std::vector<uint64_t>& wholeList = lists[keyOf[i]];
+                CellMembers& cell = members[keyOf[i]];
+                uint64_t& mix = si.hasBlas ? cell.lazy : cell.urgent;
+                mix = (mix ^ ((static_cast<uint64_t>(p.s) << 32) | si.version)) * 1099511628211ull;
+                cell.list.push_back({ p.s, si.version });
+                for (UINT c = p.first; c < p.first + p.count; c++) wholeList.push_back((static_cast<uint64_t>(p.s) << 32) | cut[c]);
+                float d2 = 0.f;
+                for (int a = 0; a < 3; a++) { const float d = (std::max)((std::max)(si.lo[a] - camera[a], camera[a] - si.hi[a]), 0.f); d2 += d * d; }
+                const auto found = nearest.find(keyOf[i]);
+                if (found == nearest.end() || d2 < found->second) nearest[keyOf[i]] = d2;
             }
             snapshot.cellCount = static_cast<UINT>(lists.size());
-            (void)cpu;
-            // The cells whose part changed, and those that emptied
+            // The cells whose part changed, nearest first (when the arena is short, the far ones wait), and those that emptied
+            std::vector<std::pair<float, const std::pair<const uint64_t, std::vector<uint64_t>>*>> order;
+            for (const auto& entry : lists) order.push_back({ nearest[entry.first], &entry });
+            std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
             std::vector<const std::vector<uint64_t>*> work;
-            for (const auto& entry : lists)
+            for (const auto& ordered : order)
             {
+                const auto& entry = *ordered.second;
                 if (entry.second.empty()) continue; // its instances' clusters are all culled or none is in the cut
                 uint64_t hash = 1469598103934665603ull;
                 for (uint64_t pair : entry.second) { hash ^= pair; hash *= 1099511628211ull; }
@@ -786,7 +909,7 @@ namespace Graphics
             snapshot.selectMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
 
             std::atomic<size_t> next(0);
-            const auto run = [&]() { for (size_t i = next++; i < builds; i = next++) BuildClusterCell(statics, *work[i], snapshot.cells[i]); };
+            const auto run = [&]() { const ClusterBackgroundPriority background; for (size_t i = next++; i < builds; i = next++) BuildClusterCell(statics, *work[i], snapshot.cells[i]); };
             const size_t threads = (std::min)(builds, static_cast<size_t>((std::max)(2u, (std::min)(8u, std::thread::hardware_concurrency())) - 2));
             std::vector<std::thread> pool;
             for (size_t t = 1; t < threads; t++) pool.emplace_back(run);
@@ -808,12 +931,22 @@ namespace Graphics
             barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &barrier);
             d3d.cmdList[d3d.frameIndex]->SetComputeRootUnorderedAccessView(resources.swVoxelCacheParamIndex, resources.swClusterAttr->GetGPUVirtualAddress());
-            const UINT row = 65536;
-            DispatchSoftwareRays(d3d, resources, pso, row, (resources.swClusterAttrVerts + row - 1) / row, 1, 64, 1);
+            // An eighth of the vertices a frame, in rows (all at once was 130 ms of GPU at Sponza's load; a row a frame
+            // kept the cells from the probe rays for 500 frames with 20,000 boxes), a group of 64 threads a vertex
+            // (ClusterBakeRGS.hlsl). The constants' depth carries the first row + 1, the dispatch's is 1; the first cut
+            // waits for the last row. (A row is 32,768 vertices: one group each, within the 65,535 a dispatch allows.)
+            const UINT row = 32768;
+            const UINT totalRows = (std::max)(DivRoundUp(resources.swClusterAttrVerts, row), 1u);
+            const UINT rows = (std::min)(DivRoundUp(totalRows, 8u), totalRows - (std::min)(resources.swClusterAttrRow, totalRows));
+            const UINT consts[4] = { row * 64u, rows, resources.swClusterAttrRow + 1u, resources.swNodesIndex };
+            d3d.cmdList[d3d.frameIndex]->SetComputeRoot32BitConstants(resources.swRootParamIndex, 4, consts, 0);
+            d3d.cmdList[d3d.frameIndex]->SetPipelineState(pso);
+            if (rows > 0) d3d.cmdList[d3d.frameIndex]->Dispatch(row, rows, 1);
             barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
             d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &barrier);
-            resources.swClusterAttrBaked = true;
+            resources.swClusterAttrRow += rows;
+            if (resources.swClusterAttrRow >= totalRows) resources.swClusterAttrBaked = true;
         }
 
         static void ClusterArenaBarrier(Globals& d3d, Resources& resources, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
@@ -843,13 +976,31 @@ namespace Graphics
             bytes += (g_clusterLodPending[0].size() + g_clusterLodPending[1].size()) * 16;
             ID3D12Resource* upload = nullptr;
             UINT8* ptr = nullptr;
+            ClusterUpload* slot = nullptr;
             if (bytes > 0)
             {
-                BufferDesc desc = { bytes, 0, EHeapType::UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE };
-                // (no upload buffer: the snapshot is dropped, and taken again)
-                if (!CreateBuffer(d3d, desc, &upload)) { g_clusterStaticsDirty = true; g_clusterCullResync = true; return false; }
-                D3D12_RANGE none = {};
-                if (FAILED(upload->Map(0, &none, reinterpret_cast<void**>(&ptr)))) { upload->Release(); g_clusterStaticsDirty = true; g_clusterCullResync = true; return false; }
+                // The smallest free one that is large enough; else a new one (a power of two, at least 4 MiB), the
+                // free ones beyond four let go of first
+                for (ClusterUpload& u : g_clusterUploads)
+                    if (u.frame + MAX_FRAMES_IN_FLIGHT + 1 <= d3d.frameCounter && u.size >= bytes && (!slot || u.size < slot->size)) slot = &u;
+                if (!slot)
+                {
+                    size_t free = 0;
+                    for (size_t k = g_clusterUploads.size(); k-- > 0;)
+                        if (g_clusterUploads[k].frame + MAX_FRAMES_IN_FLIGHT + 1 <= d3d.frameCounter && ++free > 4) { SAFE_RELEASE(g_clusterUploads[k].buffer); g_clusterUploads.erase(g_clusterUploads.begin() + k); }
+                    UINT64 size = 4ull << 20;
+                    while (size < bytes) size *= 2;
+                    ClusterUpload u; u.size = size;
+                    BufferDesc desc = { size, 0, EHeapType::UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE };
+                    // (no upload buffer: the snapshot is dropped, and taken again)
+                    if (!CreateBuffer(d3d, desc, &u.buffer)) { g_clusterStaticsDirty = true; g_clusterCullResync = true; return false; }
+                    D3D12_RANGE none = {};
+                    if (FAILED(u.buffer->Map(0, &none, reinterpret_cast<void**>(&u.ptr)))) { u.buffer->Release(); g_clusterStaticsDirty = true; g_clusterCullResync = true; return false; }
+                    g_clusterUploads.push_back(u);
+                    slot = &g_clusterUploads.back();
+                }
+                slot->frame = d3d.frameCounter;
+                upload = slot->buffer; ptr = slot->ptr;
                 ClusterArenaBarrier(d3d, resources, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST);
             }
             UINT64 offset = 0;
@@ -929,10 +1080,7 @@ namespace Graphics
             }
             if (upload)
             {
-                upload->Unmap(0, nullptr);
                 ClusterArenaBarrier(d3d, resources, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ);
-                g_clusterUploads.push_back(upload);
-                while (g_clusterUploads.size() > MAX_FRAMES_IN_FLIGHT + 2) { SAFE_RELEASE(g_clusterUploads.front()); g_clusterUploads.erase(g_clusterUploads.begin()); }
             }
 
             resources.swClusterCells.clear();
@@ -945,6 +1093,7 @@ namespace Graphics
                 memcpy(cell.lo, entry.second.lo, sizeof(cell.lo)); memcpy(cell.hi, entry.second.hi, sizeof(cell.hi));
                 memcpy(cell.toCell, entry.second.toCell, sizeof(cell.toCell));
                 cell.root = entry.second.nodeOff;
+                cell.triOff = entry.second.triOff; cell.triCount = entry.second.triCount;
                 cell.id = entry.second.id;
                 cell.key = entry.first;
                 cell.stale = true; // until UpdateClusterCells has looked
@@ -967,8 +1116,11 @@ namespace Graphics
                 if (w + 1 >= liveWords) continue;
                 g_clusterCulledMark[change.first] = change.second;
                 UINT& id = resources.swClusterInstLive[w];
+                // One no longer culled that no cell build holds yet stays culled until the build of its cell that takes
+                // it in is applied (that cell's hash has changed, so it is rebuilt in its turn). It was too small to
+                // matter a moment ago, so leaving it out a little longer costs nothing to see; tracing it as an instance
+                // meanwhile put thousands in the top level while the camera moved (its build every frame, 2 to 4 ms).
                 if (change.second) { if (id == 0u || id == SW_LIVE_CULLED) { id = SW_LIVE_CULLED; resources.swClusterInstLive[w + 1] = change.second - 1u; } }
-                else if (id == SW_LIVE_CULLED) id = 0u;
             }
             g_clusterApplyCount++;
             resources.swClusterLiveEpoch++;
@@ -980,7 +1132,7 @@ namespace Graphics
             resources.swClusterWinApplyMaxMs = (std::max)(resources.swClusterWinApplyMaxMs, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - applyStart).count());
             resources.swClusterFlatLive = true;
             static UINT logged = 0;
-            if (logged++ < 24 || failed) log << "\nCluster LOD snapshot: " << g_clusterCells.size() << " cells (" << built << " rebuilt" << (failed ? ", " + std::to_string(failed) + " NOT, arena full" : "")
+            if (logged++ < 24 || failed) log << "\nCluster LOD snapshot: " << g_clusterCells.size() << " cells (" << built << " rebuilt" << (failed ? ", " + std::to_string(failed) + " NOT, arena full" : "") << (snapshot.splits ? ", " + std::to_string(snapshot.splits) + " split" : "") << (snapshot.budgetCulled ? ", " + std::to_string(snapshot.budgetCulled) + " culled to fit the arena" : "")
                 << "), " << clusters << " clusters, " << tris << " triangles, cut's mean level " << (snapshot.clusters ? static_cast<double>(snapshot.levelSum) / snapshot.clusters : 0.0) << ", " << snapshot.culled << " instances culled; cut selected in " << snapshot.selectMs << " ms, all in " << snapshot.ms
                 << " ms; arena " << g_clusterArena[0].used * 80 / 1048576 << "+" << g_clusterArena[1].used * 16 / 1048576 << " MiB used" << std::flush;
             return true;
@@ -1000,31 +1152,35 @@ namespace Graphics
                 for (const auto& entry : g_clusterCells)
                     previous[entry.first] = { entry.second.cutHash, entry.second.urgentHash, entry.second.lazyHash, d3d.frameCounter - entry.second.builtFrame >= d3d.clusterRebuildCooldown };
                 g_clusterLaunchFrame = d3d.frameCounter;
-                g_clusterFlatBuild = std::async(std::launch::async, BuildClusterSnapshot, camera, errorThreshold, d3d.instanceCullSize, g_clusterCellSize, d3d.clusterOwnSize, std::move(previous), g_clusterCullResync,
+                g_clusterFlatBuild = std::async(std::launch::async, BuildClusterSnapshot, camera, errorThreshold, d3d.instanceCullSize, g_clusterCellSize, d3d.clusterOwnSize, (std::max)(d3d.clusterArenaTris / 4u, 4096u), static_cast<UINT64>(d3d.clusterArenaTris) * 3 / 5, std::move(previous), g_clusterCullResync,
                     std::shared_ptr<const ClusterStatics>(g_clusterStatics));
                 g_clusterStaticsDirty = false;
                 g_clusterCullResync = false;
             };
-            // The first one is waited for (once): rays never trace anything but a cut
-            // and so is the one after a camera jump (the one in flight, for the old place, is published first)
-            const bool first = !resources.swClusterFlatLive;
-            if (first || g_clusterWait)
-            {
-                if (!first && g_clusterFlatBuild.valid())
-                {
-                    ClusterSnapshot old = g_clusterFlatBuild.get();
-                    if (!ApplyClusterSnapshot(d3d, resources, old, log)) return false;
-                }
-                if (!g_clusterFlatBuild.valid()) launch();
-                g_clusterFlatBuild.wait();
-                g_clusterWait = false;
-            }
+            // None is waited for. Until the first is up the probe rays trace the proxy or the full BVH (DDGI_D3D12.cpp);
+            // waiting for it was a frame of 116 ms at Sponza's load. One after a camera jump: the probes stay where they
+            // were, with the old place's cut, until it is up (swClusterJumpPending)
+            if (!resources.swClusterFlatLive && !g_clusterFlatBuild.valid()) launch();
             if (g_clusterFlatBuild.valid())
             {
-                if (g_clusterFlatBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                // (the first not while the cells' attributes are being baked: BakeClusterAttributes, from the probe
+                // trace; if that has not started, as with DDGI off, the cut comes up as before)
+                if ((resources.swClusterFlatLive || resources.swClusterAttrBaked || resources.swClusterAttrRow == 0) && g_clusterFlatBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
                 {
                     ClusterSnapshot snapshot = g_clusterFlatBuild.get();
+                    const bool first = !resources.swClusterFlatLive;
                     if (!ApplyClusterSnapshot(d3d, resources, snapshot, log)) return false;
+                    // (the first: the probes traced the proxy until now, so they start again on the cut)
+                    if (first && resources.swClusterFlatLive) resources.swClusterJumped = true;
+                    // The first started since a camera jump: the new place's cut is up, so the cascades snap to it and the
+                    // probes start again (DDGI_D3D12.cpp). Until now they stayed at the old place, traced with its cut;
+                    // waiting for this one on the jump's frame instead was a frame of 45 ms with 100 Sponzas.
+                    if (g_clusterJumpFrame != ~0u && g_clusterLaunchFrame >= g_clusterJumpFrame)
+                    {
+                        g_clusterJumpFrame = ~0u;
+                        resources.swClusterJumpPending = false;
+                        resources.swClusterJumped = true;
+                    }
                 }
             }
             else
@@ -1034,25 +1190,41 @@ namespace Graphics
                 float moved = 0.f;
                 for (int a = 0; a < 3; a++) moved += (cameraPosition[a] - g_clusterFlatCamera[a]) * (cameraPosition[a] - g_clusterFlatCamera[a]);
                 // (a change to the instances at rest alone: not more often than every 4th frame)
-                if (moved > 0.25f * 0.25f || (g_clusterStaticsDirty && d3d.frameCounter - g_clusterLaunchFrame >= 4) || errorThreshold != g_clusterFlatThreshold || d3d.instanceCullSize != g_clusterFlatCull) launch();
+                // (and after a camera jump or world change: its hold on the cascades ends only with a snapshot started since,
+                // which a world change, the camera where it was, would not otherwise start)
+                if (g_clusterJumpFrame != ~0u || moved > 0.25f * 0.25f || (g_clusterStaticsDirty && d3d.frameCounter - g_clusterLaunchFrame >= 4) || errorThreshold != g_clusterFlatThreshold || d3d.instanceCullSize != g_clusterFlatCull) launch();
             }
             return resources.swClusterFlatLive;
         }
 
         void UpdateClusterCells(Globals& d3d, Resources& resources, const Scenes::Scene& scene)
         {
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            const auto since = [](std::chrono::high_resolution_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t).count(); };
+            resources.swPhaseMs[0] = resources.swPhaseMs[1] = resources.swPhaseMs[2] = 0.0;
             UpdateClusterStatics(resources, scene);
-            if (!(d3d.softwareRT && d3d.softwareClusters) || !g_clusterCPU.ready || !g_clusterLog) return;
+            resources.swPhaseMs[0] = since(t0);
+            if (!(d3d.softwareRT && d3d.softwareClusters) || !g_clusterCPU.ready || !g_clusterLog)
+            {
+                // (no cut to wait for: a teleport's pending hold on the cascades ends)
+                g_clusterJumpFrame = ~0u; resources.swClusterJumpPending = false;
+                return;
+            }
             const auto& eyePos = scene.GetActiveCamera().data.position;
             const float eye[3] = { eyePos.x, eyePos.y, eyePos.z };
             static float lastEye[3] = { 0.f, 0.f, 0.f };
             float jump = 0.f;
             for (int a = 0; a < 3; a++) { jump += (eye[a] - lastEye[a]) * (eye[a] - lastEye[a]); lastEye[a] = eye[a]; }
             // A teleport (the camera moved further than a frame's travel), or the game said the world changed (a load
-            // door between two places that share coordinates): the snapshot is waited for and the probes start again
-            if (resources.swClusterFlatLive && (jump > d3d.clusterJumpDistance * d3d.clusterJumpDistance || resources.swWorldChanged)) { g_clusterWait = true; resources.swClusterJumped = true; }
+            // door between two places that share coordinates): the probes start again once a snapshot for the new place
+            // is up (UpdateClusterSingleBVH), and stay as they are until then
+            if (resources.swClusterFlatLive && (jump > d3d.clusterJumpDistance * d3d.clusterJumpDistance || resources.swWorldChanged)) { g_clusterJumpFrame = d3d.frameCounter; resources.swClusterJumpPending = true; }
             resources.swWorldChanged = false;
+            const auto t1 = std::chrono::high_resolution_clock::now();
             UpdateClusterSingleBVH(d3d, resources, eye, d3d.clusterError, *g_clusterLog);
+            resources.swPhaseMs[1] = since(t1);
+            const auto t2 = std::chrono::high_resolution_clock::now();
+            struct Timed { double& out; std::chrono::high_resolution_clock::time_point t; ~Timed() { out = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t).count(); } } timed{ resources.swPhaseMs[2], t2 };
 
             // The cells that hold an instance which is no longer as they hold it: their triangles are checked against
             // the live words. By each cell's own members, so that one whose instance now belongs to another cell's
@@ -1073,10 +1245,11 @@ namespace Graphics
         void CleanupClusterBVH(Resources& resources)
         {
             g_clusterLog = nullptr;
+            g_clusterJumpFrame = ~0u; resources.swClusterJumpPending = false;
             if (g_clusterFlatBuild.valid()) g_clusterFlatBuild.wait();
             g_clusterFlatBuild = std::future<ClusterSnapshot>();
             for (int i = 0; i < 2; i++) SAFE_RELEASE(resources.swClusterArena[i]);
-            for (ID3D12Resource*& upload : g_clusterUploads) SAFE_RELEASE(upload);
+            for (ClusterUpload& upload : g_clusterUploads) SAFE_RELEASE(upload.buffer);
             g_clusterUploads.clear();
             SAFE_RELEASE(resources.swClusterTriCluster);
             SAFE_RELEASE(resources.swClusterTriClusterUpload);

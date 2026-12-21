@@ -28,6 +28,7 @@ namespace Graphics
                 // Shaders
                 Shaders::ShaderRTPipeline    rtShaders;
                 Shaders::ShaderProgram       indirectCS;
+                Shaders::ShaderProgram       indirectFillCS[2];    // RTXGI_GATHER_SPARSE: its fill-in and finishing passes
 
                 // Ray Tracing
                 ID3D12Resource*              shaderTable = nullptr;
@@ -39,6 +40,12 @@ namespace Graphics
                 ID3D12PipelineState*         swPSO = nullptr;
                 Shaders::ShaderProgram       swClusterFlatCS;           // probe rays on the cluster LOD cut's one BVH
                 ID3D12PipelineState*         swClusterFlatPSO = nullptr;
+                Shaders::ShaderProgram       swSweepCS[20];              // the sparse line sweep, its results' clear (ProbeTraceRGS.hlsl, RTXGI_SW_VOXEL_SWEEP)
+                ID3D12PipelineState*         swSweepPSO[20] = {};
+                bool                         srcRequested = false;      // the config's ddgi.splitRC, a frame (Update)
+                bool                         srcAvailable = false;      // its shaders compiled (the voxel sweep is on)
+                bool                         srcCatchUp = true;         // the config's ddgi.srcCatchUp
+                bool                         srcActive = false;         // RTXGI_SRC: split radiance cascades this frame (SplitRC.hlsl) in place of the volumes
                 Shaders::ShaderProgram       swProxyCS;       // software probe trace against the simplified proxy
                 ID3D12PipelineState*         swProxyPSO = nullptr;
                 Shaders::ShaderProgram       proxyBakeCS;     // the proxy's vertex albedo bake (ProxyBakeRGS.hlsl)
@@ -47,10 +54,13 @@ namespace Graphics
                 ID3D12PipelineState*         clusterBakePSO = nullptr;
                 Shaders::ShaderProgram       proxyWeldCS[3];  // its shared points: cleared, summed, written (ProxyWeldClear, ProxyWeld, ProxyWeldApply)
                 ID3D12PipelineState*         proxyWeldPSO[3] = {};
+                Shaders::ShaderProgram       voxelCS[15];      // the voxel clipmap: build, resolve, distances x y z, sun visibility, build from the cells (VoxelizeRGS.hlsl)
+                ID3D12PipelineState*         voxelPSO[15] = {};
                 std::ofstream*               log = nullptr;
                 DirectX::XMFLOAT3            brixCenter = { 0.f, 0.f, 0.f }; // the camera (the cascades' centre)
                 ID3D12StateObjectProperties* rtpsoInfo = nullptr;
                 ID3D12PipelineState*         indirectPSO = nullptr;
+                ID3D12PipelineState*         indirectFillPSO[2] = {};
 
                 // Shader Table
                 UINT                         shaderTableSize = 0;
@@ -108,7 +118,38 @@ namespace Graphics
                 std::vector<ProbeSchedule>   probeSchedules;
                 uint64_t                     acTraceCursor = 0;
                 uint64_t                     acRelightCursor = 0;
+                uint64_t                     acDynamicCursor = 0;  // the moving object served first (when the trace share runs out)
+                UINT                         acDynamic = 0;        // this frame's probes traced for moving objects
+
+                // RTXGI_PROBE_INSIDE=1: the finest volume's probes inside a moving object (their data read back each frame)
+                struct InsideSlot
+                {
+                    ID3D12Resource*          readback = nullptr;
+                    bool                     pending = false;
+                    std::vector<rtxgi::AABB> bounds;
+                    rtxgi::float3            origin = {}, spacing = {};
+                    rtxgi::int3              counts = {}, offsets = {};
+                };
+                bool                         insideOn = false;
+                std::vector<rtxgi::AABB>     frameBounds;          // this frame's moving boxes (from the config, in Update)
+                InsideSlot                   inside[MAX_FRAMES_IN_FLIGHT];
+                std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> insideFootprints;
+                uint64_t                     insideFrames = 0;     // since the log last took them
+                uint64_t                     insideActive = 0;     // active probes inside, summed over those frames
+                uint64_t                     insideInactive = 0;
+                UINT                         insideActiveMax = 0;
+                // ... and from frame to frame: probes that moved (> 2 cm), moved straight back (opposite to their last
+                // move), or changed state (the finest volume, all its probes)
+                std::vector<float>           insidePrevOffset, insidePrevDelta, insidePrevState;
+                rtxgi::int3                  insidePrevScroll = {};
+                uint64_t                     insideMoved = 0, insideReversed = 0, insideFlipped = 0;
+                uint64_t                     allInactive = 0; double allOffset = 0.0;  // (all the volume's probes: inactive, relocation offset (m), summed over reads)
                 UINT                         acCounts[3] = {};     // this frame's new, traced and relit probes
+                bool                         acActive = false;     // prioritised updates on this frame (every volume scheduled)
+                UINT                         acRaysPerFrame = 0;   // ddgi.ac.raysPerFrame (0: off)
+                uint64_t                     acRpfFrame = 0;       // the frame the schedule was made for (its slice: the trace's and the blend's)
+                float                        rpfChangeThreshold = 0.f; // (the trace's compile: the change driven blend's threshold, 0 off)
+                std::vector<UINT>            probeListCount;       // RTXGI_SW_PROBE_LIST: per volume, this frame's scheduled probes
                 uint64_t                     acNewWindow = 0;      // new probe traces since the log last took it
                 UINT                         worldChanges = 0;     // teleports and changes of world so far (the probes were started again)
 

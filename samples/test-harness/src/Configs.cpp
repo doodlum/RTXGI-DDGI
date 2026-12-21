@@ -217,6 +217,14 @@ namespace Configs
             if (tokens[2].compare("budget") == 0) { Store(data, config.ddgi.acProbeBudget); return true; }
             if (tokens[2].compare("traceShare") == 0) { Store(data, config.ddgi.acTraceShare); return true; }
             if (tokens[2].compare("newTraces") == 0) { Store(data, config.ddgi.acNewTraces); return true; }
+            if (tokens[2].compare("raysPerFrame") == 0) { Store(data, config.ddgi.acRaysPerFrame); return true; }
+            if (tokens[2].compare("rpfHysteresis") == 0) { Store(data, config.ddgi.acRpfHysteresis); return true; }
+            if (tokens[2].compare("rpfWindow") == 0) { Store(data, config.ddgi.acRpfWindow); return true; }
+            if (tokens[2].compare("rpfSliceBlend") == 0) { Store(data, config.ddgi.acRpfSliceBlend); return true; }
+            if (tokens[2].compare("rpfBlendEvery") == 0) { Store(data, config.ddgi.acRpfBlendEvery); return true; }
+            if (tokens[2].compare("rpfBlendThreshold") == 0) { Store(data, config.ddgi.acRpfBlendThreshold); return true; }
+            if (tokens[2].compare("rayMode") == 0) { Store(data, config.ddgi.acRayMode); return true; }
+            if (tokens[2].compare("dynamic") == 0) { Store(data, config.ddgi.acDynamic); return true; }
         }
         if (tokens[1].compare("cascades") == 0)
         {
@@ -581,6 +589,7 @@ namespace Configs
         if (tokens[1].compare("softwareRT") == 0) { Store(data, config.app.softwareRT); return true; }
         if (tokens[1].compare("softwareProxy") == 0) { Store(data, config.app.softwareProxy); return true; }
         if (tokens[1].compare("softwareClusters") == 0) { Store(data, config.app.softwareClusters); return true; }
+        if (tokens[1].compare("softwareVoxels") == 0) { Store(data, config.app.softwareVoxels); return true; }
         if (tokens[1].compare("clusterMergePrimitives") == 0) { Store(data, config.app.clusterMergePrimitives); return true; }
         if (tokens[1].compare("clusterTriangles") == 0) { Store(data, config.app.clusterTriangles); return true; }
         if (tokens[1].compare("showPerf") == 0) { Store(data, config.app.showPerf); return true; }
@@ -778,6 +787,11 @@ namespace Configs
      */
     bool Load(Config& config, std::ofstream& log)
     {
+        // The probe ray mode from the environment (the file's ddgi.ac.rayMode over it)
+        {
+            auto on = [](const char* n) { const char* e = getenv(n); return e && atoi(e) != 0; };
+            config.ddgi.acRayMode = on("RTXGI_SW_LINES") ? 3 : on("RTXGI_SW_SEGMENTS") ? 2 : on("RTXGI_LATTICE") ? 1 : 0;
+        }
         // Load the config file
         std::ifstream file(config.app.filepath, std::ios::ate | std::ios::binary);
         if (!file.is_open())

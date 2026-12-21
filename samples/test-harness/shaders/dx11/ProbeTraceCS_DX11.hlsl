@@ -26,6 +26,7 @@
 *   t24 Texture2DArray[SW_NUM_VOLUMES]   the cascades' probe data
 *   u0  RWTexture2DArray    the traced cascade's ray data
 *   u1  RWTexture2DArray    pass 1: hit cache 0        u2  RWTexture2DArray<uint4> pass 1: hit cache 1
+*   u3  RWByteAddressBuffer SW_PERSISTENT=1: the ray counter (zeroed by the game before each dispatch), see CS
 *   s0  SamplerState        bilinear, wrap
 *   b0  constants           below
 *
@@ -80,45 +81,23 @@ Texture2DArray<float4> g_CascadeProbeData[SW_NUM_VOLUMES]  : register(t24);
 SamplerState           g_Bilinear                          : register(s0);
 static uint g_Cascade = 0;
 
-#define SW_CASCADE_FETCH(i, expression) if (g_Cascade == i) return expression;
-#define SW_CASCADES_FETCH(name, type, argument, expression) \
-    float4 name(type argument) \
-    { \
-        SW_CASCADE_FETCH(0, expression(0)) \
-        SW_CASCADE_FETCH_1(expression) SW_CASCADE_FETCH_2(expression) SW_CASCADE_FETCH_3(expression) SW_CASCADE_FETCH_4(expression) SW_CASCADE_FETCH_5(expression) \
-        return float4(0.f, 0.f, 0.f, 0.f); \
-    }
-#if SW_NUM_VOLUMES > 1
-#define SW_CASCADE_FETCH_1(expression) SW_CASCADE_FETCH(1, expression(1))
-#else
-#define SW_CASCADE_FETCH_1(expression)
-#endif
-#if SW_NUM_VOLUMES > 2
-#define SW_CASCADE_FETCH_2(expression) SW_CASCADE_FETCH(2, expression(2))
-#else
-#define SW_CASCADE_FETCH_2(expression)
-#endif
-#if SW_NUM_VOLUMES > 3
-#define SW_CASCADE_FETCH_3(expression) SW_CASCADE_FETCH(3, expression(3))
-#else
-#define SW_CASCADE_FETCH_3(expression)
-#endif
-#if SW_NUM_VOLUMES > 4
-#define SW_CASCADE_FETCH_4(expression) SW_CASCADE_FETCH(4, expression(4))
-#else
-#define SW_CASCADE_FETCH_4(expression)
-#endif
-#if SW_NUM_VOLUMES > 5
-#define SW_CASCADE_FETCH_5(expression) SW_CASCADE_FETCH(5, expression(5))
-#else
-#define SW_CASCADE_FETCH_5(expression)
-#endif
-#define SW_IRRADIANCE_OF(i) g_CascadeIrradiance[i].SampleLevel(g_Bilinear, uv, 0)
-#define SW_DISTANCE_OF(i)   g_CascadeDistance[i].SampleLevel(g_Bilinear, uv, 0)
-#define SW_PROBE_DATA_OF(i) g_CascadeProbeData[i].Load(int4(coords, 0))
-SW_CASCADES_FETCH(SWFetchIrradiance, float3, uv, SW_IRRADIANCE_OF)
-SW_CASCADES_FETCH(SWFetchDistance, float3, uv, SW_DISTANCE_OF)
-SW_CASCADES_FETCH(SWFetchProbeData, uint3, coords, SW_PROBE_DATA_OF)
+// One function per texture kind: the unrolled loop names each cascade's texture by a literal, as Shader Model 5.0
+// needs. (Not a macro taking a macro's name: FXC's preprocessor cannot expand that.)
+float4 SWFetchIrradiance(float3 uv)
+{
+    [unroll] for (uint i = 0; i < SW_NUM_VOLUMES; i++) if (g_Cascade == i) return g_CascadeIrradiance[i].SampleLevel(g_Bilinear, uv, 0);
+    return float4(0.f, 0.f, 0.f, 0.f);
+}
+float4 SWFetchDistance(float3 uv)
+{
+    [unroll] for (uint i = 0; i < SW_NUM_VOLUMES; i++) if (g_Cascade == i) return g_CascadeDistance[i].SampleLevel(g_Bilinear, uv, 0);
+    return float4(0.f, 0.f, 0.f, 0.f);
+}
+float4 SWFetchProbeData(uint3 coords)
+{
+    [unroll] for (uint i = 0; i < SW_NUM_VOLUMES; i++) if (g_Cascade == i) return g_CascadeProbeData[i].Load(int4(coords, 0));
+    return float4(0.f, 0.f, 0.f, 0.f);
+}
 #define RTXGI_DDGI_FETCH_PROBE_IRRADIANCE(resources, uv)  SWFetchIrradiance(uv)
 #define RTXGI_DDGI_FETCH_PROBE_DISTANCE(resources, uv)    SWFetchDistance(uv)
 #define RTXGI_DDGI_FETCH_PROBE_DATA(resources, coords)    SWFetchProbeData(coords)
@@ -343,8 +322,8 @@ float3 MissRadiance(float3 origin, float3 rayDirection, float rayLength)
     return saturate(irradiance / SW_PI + remaining * g_SkyRadiance);
 }
 
-[numthreads(32, 1, 1)]
-void CS(uint3 launch : SV_DispatchThreadID)
+// One probe ray: launch is (ray, probe in its plane, plane), as a thread of the thread-per-ray dispatch
+void TraceProbeRay(uint3 launch)
 {
     g_Launch = launch;
     const DDGIVolumeDescGPUPacked packedVolume = g_Volumes[g_VolumeIndex];
@@ -458,3 +437,40 @@ void CS(uint3 launch : SV_DispatchThreadID)
     DDGIStoreProbeRayFrontfaceHit(g_RayData, outputCoords, volume, saturate(radiance), hit.t);
     HitStore(outputCoords, position, hit.t, surface.albedo, surface.emissive, normal);
 }
+
+#ifndef SW_PERSISTENT
+#define SW_PERSISTENT 0
+#endif
+
+#if SW_PERSISTENT
+// Persistent threads (docs/GameIntegration.md 11.1: 1 to 12% of the trace in the harness, the same images). Each
+// thread takes its next ray from the counter until the volume's rays are gone. The game zeroes the counter (its
+// first word) before each dispatch, and dispatches only enough groups to fill the GPU (for example
+// min(ceil(rays / 32), 4096)). A plain atomic: no wave operations, legal in cs_5_0.
+RWByteAddressBuffer g_RayCounter : register(u3);
+
+[numthreads(32, 1, 1)]
+void CS(uint3 unused : SV_DispatchThreadID)
+{
+    const DDGIVolumeDescGPU volume = UnpackDDGIVolumeDescGPU(g_Volumes[g_VolumeIndex]);
+    const uint numRays = uint(volume.probeNumRays);
+    const uint probesPerPlane = uint(DDGIGetProbesPerPlane(volume.probeCounts));
+    const uint total = numRays * uint(volume.probeCounts.x * volume.probeCounts.y * volume.probeCounts.z);
+    [loop] for (uint taken = 0; taken < 0x100000u; taken++) // (bounded: FXC aborts on an endless loop here)
+    {
+        uint ray;
+        g_RayCounter.InterlockedAdd(0, 1, ray);
+        if (ray >= total) return;
+        const uint probe = ray / numRays;
+        g_DitherRay = 0; g_DitherHit = 0;
+        TraceProbeRay(uint3(ray % numRays, probe % probesPerPlane, probe / probesPerPlane));
+    }
+}
+#else
+// A thread per ray: Dispatch(ceil(raysPerProbe / 32), probes per plane, planes)
+[numthreads(32, 1, 1)]
+void CS(uint3 launch : SV_DispatchThreadID)
+{
+    TraceProbeRay(launch);
+}
+#endif

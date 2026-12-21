@@ -168,6 +168,7 @@ float DDGILoadProbeRayDistance(Texture2DArray<float4> RayData, uint3 coords, DDG
 #define RTXGI_DDGI_PROBE_SCHEDULE_TRACE  1  // its rays traced (a full update, its hits cached)
 #define RTXGI_DDGI_PROBE_SCHEDULE_RELIGHT 2 // its cached hits lit again (lighting only), its rays as when they were traced
 #define RTXGI_DDGI_PROBE_SCHEDULE_NEW    3  // traced: it came in with a scroll, or has no hits cached yet
+#define RTXGI_DDGI_PROBE_SCHEDULE_TRACE_ONLY 4 // traced (rays per frame: its slice), not blended this frame
 
 uint DDGIScheduleHash(uint x)
 {
@@ -197,8 +198,35 @@ float4 DDGIGetScheduledRayRotation(uint probeIndex, uint generation)
  * Computes a spherically distributed, normalized ray direction for the given ray index in a set of ray samples.
  * Applies the given random probe ray rotation to "non-fixed" ray direction samples.
  */
+#ifndef RTXGI_DDGI_LATTICE_RAYS
+#define RTXGI_DDGI_LATTICE_RAYS 0
+#endif
+#if RTXGI_DDGI_LATTICE_RAYS
+// (lattice rays: the probe grid's own directions, fixed, not rotated: DDGILatticeRays.hlsl; 256 rays a probe, the grid's
+// spacing the same on every axis)
+#include "DDGILatticeRays.hlsl"
+int3 DDGIGetLatticeRayStep(int rayIndex)
+{
+    const int3 d = c_DDGILatticeLine256[rayIndex & 127];
+    return rayIndex < 128 ? d : -d;
+}
+#endif
+
+// A ray's weight in the blend: its share of the sphere (lattice rays), else 1
+float DDGIGetProbeRayWeight(int rayIndex)
+{
+#if RTXGI_DDGI_LATTICE_RAYS
+    return c_DDGILatticeWeight256[rayIndex & 255];
+#else
+    return 1.f;
+#endif
+}
+
 float3 DDGIGetProbeRayDirection(int rayIndex, DDGIVolumeDescGPU volume, float4 rotation)
 {
+#if RTXGI_DDGI_LATTICE_RAYS
+    return normalize(float3(DDGIGetLatticeRayStep(rayIndex)));
+#endif
     bool isFixedRay = false;
     int sampleIndex = rayIndex;
     int numRays = volume.probeNumRays;
@@ -221,6 +249,9 @@ float3 DDGIGetProbeRayDirection(int rayIndex, DDGIVolumeDescGPU volume, float4 r
  */
 float3 DDGIGetProbeRayDirection(int rayIndex, DDGIVolumeDescGPU volume)
 {
+#if RTXGI_DDGI_LATTICE_RAYS
+    return normalize(float3(DDGIGetLatticeRayStep(rayIndex)));
+#endif
     bool isFixedRay = false;
     int sampleIndex = rayIndex;
     int numRays = volume.probeNumRays;

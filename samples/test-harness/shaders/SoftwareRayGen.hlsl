@@ -65,6 +65,13 @@ struct SWHitState
 };
 
 static uint3      g_SWLaunch;
+// (RTXGI_SW_LINES, list mode 3: the launch is a line of probes along a lattice ray (x: the line, ProbeTraceRGS.hlsl's
+// ProbeLineGen), not a probe's ray)
+static bool       g_SWLineMode = false;
+// (RTXGI_SW_SEGMENTS: the slot header's word 6, the pass of the segment trace: 1 a probe ray's segment to the next probe on
+// its lattice line, 2 the ray's result from the segments ahead; 0 the plain trace)
+static uint       g_SWSegmentPass = 0u;
+#define SW_HAS_LINES 1
 static uint       g_SWVolumeOffset = 0; // SW_MERGED_VOLUMES: the volume of this thread, past the root constants' one
 static RayDesc    g_SWRay;
 static SWHitState g_SWHit;
@@ -560,6 +567,114 @@ bool SWClusterAlphaPass(uint meshIndex, uint geometryIndex, uint tri, float2 bar
 static SWKHit g_SWKHit; // the last trace's
 #endif
 
+// The voxel clipmap (prototype, include/SWVoxel.hlsl): the static scene for cluster LOD's probe rays
+#ifndef SW_VOXELS
+#define SW_VOXELS 0
+#endif
+static uint g_SWVoxelFirstLevel = 0; // the clipmap level a ray starts at (a probe ray's: its cascade's, ProbeTraceRGS.hlsl)
+static float g_SWVoxelHitSize = 0.f;  // the last voxel hit's voxel size (its shadow rays start SW_VOXEL_SHADOW_SKIP of them out)
+static uint g_SWVoxelSunVis = 255u;   // the last voxel hit's sun visibility (SWV_VIS_OFFSET: VoxelizeRGS.hlsl's VoxelInject)
+static uint g_SWVoxelOcc = 0u;        // the last voxel hit's neighbours and occlusion (SWV_OCC_OFFSET: VoxelizeRGS.hlsl's VoxelNeighbours)
+static float3 g_SWVoxelHitNormal = 0.f;
+#ifndef SW_VOXEL_OCC
+#define SW_VOXEL_OCC 0 // bit 0: a voxel hit's irradiance times its neighbours' ambient occlusion; bit 1: its sun shadow ray
+                       // first asks the neighbour towards the sun (a micro shadow, inside the shadow ray's skip)
+#endif
+#ifndef SW_VOXEL_OCC_STRENGTH
+#define SW_VOXEL_OCC_STRENGTH 1.f
+#endif
+#ifndef SW_VOXEL_SUN_BAKED
+#define SW_VOXEL_SUN_BAKED 0 // a voxel hit's shadow ray to the sun: its voxel's stored visibility, then only the moving instances traced (1: measured darker, no faster)
+#endif
+#ifndef SW_VOXEL_SHADOW_SKIP
+#define SW_VOXEL_SHADOW_SKIP 2.f // a voxel hit's shadow rays: the first this many of its voxels passed over (the surface's own voxels, at a low sun)
+#endif
+#ifndef SW_VOXEL_NORMAL_OFFSET
+#define SW_VOXEL_NORMAL_OFFSET 1.f // a voxel hit's shading point off its surface, in voxels
+#endif
+#ifndef SW_VOXEL_OWN_LEVEL
+#define SW_VOXEL_OWN_LEVEL 1 // a probe ray starts at its cascade's level (0: at the finest)
+#endif
+#ifndef SW_VOXEL_BACK_COS
+#define SW_VOXEL_BACK_COS 0.f // a voxel hit is a back face where its normal faces away by more than this (cosine)
+#endif
+#ifndef SW_VOXEL_BACK_MODE
+#define SW_VOXEL_BACK_MODE 1 // 1: a back face by the side of the voxel's plane the ray's origin is on; 0: by the ray's direction
+#endif
+#ifndef SW_VOXEL_BEHIND
+#define SW_VOXEL_BEHIND 1.5f // (mode 1: how far behind the plane, in voxels, the origin is before it is a back face)
+#endif
+#ifndef SW_VOXEL_CELLS
+#define SW_VOXEL_CELLS 0 // the voxels built from cluster LOD's cells (the whole world's instances at rest), which the top level then holds too: voxel rays pass over them
+#endif
+#ifndef SW_VOXEL_HYBRID
+#define SW_VOXEL_HYBRID 0 // the finest N cascades' probe rays trace the static scene as triangles (cluster LOD's cells), the rest as voxels
+#endif
+#ifndef SW_VOXEL_TRI_SHADOW
+#define SW_VOXEL_TRI_SHADOW 0
+#endif
+#if SW_VOXELS
+#if SW_DX11
+ByteAddressBuffer SWFixedVoxels : register(t5, space5);
+#define SWV_LOAD(a)  SWFixedVoxels.Load(a)
+#define SWV_LOAD2(a) SWFixedVoxels.Load2(a)
+#define SWV_LOAD4(a) SWFixedVoxels.Load4(a)
+#else
+#define SWV_LOAD(a)  ByteAddrBuffer[SW_PROXY_ROOT + 22u].Load(a)
+#define SWV_LOAD2(a) ByteAddrBuffer[SW_PROXY_ROOT + 22u].Load2(a)
+#define SWV_LOAD4(a) ByteAddrBuffer[SW_PROXY_ROOT + 22u].Load4(a)
+#endif
+#include "include/SWVoxel.hlsl"
+#ifndef SW_VOXEL_SWEEP
+#define SW_VOXEL_SWEEP 0 // the probe rays' voxel hits from the sparse line sweep (ProbeTraceRGS.hlsl's ProbeSweep), not marched
+#endif
+#if SW_VOXEL_SWEEP
+#if SW_DX11
+ByteAddressBuffer SWSweepHits : register(t6, space5);
+#define SWV_SWEEP_LOAD(a) SWSweepHits.Load(a)
+#else
+#define SWV_SWEEP_LOAD(a) ByteAddrBuffer[SW_PROXY_ROOT + 23u].Load(a)
+#endif
+static bool g_SWSweepRay = false;  // the next trace is a probe ray whose voxel hit the sweep found
+static uint g_SWSweepKey = 0xFFFFFFFFu;
+#endif
+
+// A voxel hit as the probe rays' closest hit leaves it. Its position: just short of where the ray entered the voxel
+// (in the empty voxel before it), and a voxel off the surface along the normal, so its shadow rays start clear of
+// the voxels of its own surface. A voxel whose surfaces face every way is a front face from any side, its normal
+// the ray's reverse.
+PackedPayload SWVoxelPayload(SWVHit hit, float3 origin, float3 direction)
+{
+    const SWVSurface surface = SWVShade(hit);
+    const bool hasNormal = dot(surface.normal, surface.normal) > 0.5f;
+    const float3 normal = hasNormal ? surface.normal : -direction;
+    // (a back face only where the averaged normal clearly faces away, SW_VOXEL_BACK_COS: at ledges and corners it
+    // leans, and a back face's ray is dropped from the probe's blend rather than counted dark)
+#if SW_VOXEL_BACK_MODE >= 1
+    // (SW_VOXEL_BACK_MODE 1: a back face where the ray's origin is behind the voxel's plane by more than
+    // SW_VOXEL_BEHIND voxels: from inside a solid, its surfaces' planes face away; from in front, whichever way the
+    // voxel is entered, it is the surface's front, shaded with its normal)
+    const bool front = (SW_VOXEL_BACK_MODE == 2) || (!hit.inside && hit.originSide >= -SW_VOXEL_BEHIND);  // (2: never a back face)
+    const float3 n = (!hasNormal || front) ? normal : -normal;
+#else
+    const bool front = !hit.inside && dot(normal, direction) <= SW_VOXEL_BACK_COS;
+    // (towards the ray: a front face whose normal leans away by up to SW_VOXEL_BACK_COS is shaded on the ray's side)
+    const float3 n = (front && dot(normal, direction) <= 0.f) ? normal : -normal;
+#endif
+    Payload p = (Payload)0;
+    p.hitT = hit.t;
+    p.hitKind = front ? HIT_KIND_TRIANGLE_FRONT_FACE : HIT_KIND_TRIANGLE_BACK_FACE;
+    p.worldPosition = origin + direction * (hit.t - 0.01f * hit.size) + n * (SW_VOXEL_NORMAL_OFFSET * hit.size);
+    p.normal = n;
+    p.shadingNormal = n;
+    p.albedo = surface.albedo;
+    p.emissive = surface.emissive;
+    p.opacity = 1.f;
+    p.roughness = 1.f;
+    return PackPayload(p);
+}
+#endif
+
 // Closest hit on a cluster tri (the hit state's InstanceID: the mesh, GeometryIndex: the primitive,
 // PrimitiveIndex: the cluster tri): as the probe rays' CHS_GI shades it, at the texture's middle mip
 void SWClusterCHS(inout PackedPayload packedPayload, BuiltInTriangleIntersectionAttributes attrib)
@@ -653,8 +768,73 @@ void SWTraceRay(uint flags, RayDesc ray, inout PackedPayload payload)
 #if SW_CLUSTER_FLAT
     // Cluster LOD: everything is in the top level (the cut's cells, the instances that move)
     g_SWEndSearch = false;
+#if SW_VOXELS
+    // The voxel clipmap (prototype): the static scene's voxels, from the ray's own level out; then the moving
+    // instances' triangles (the top level holds only them) up to the voxel's hit
+#if SW_VOXEL_TRI_SHADOW
+    // (an experiment: shadow rays on the cells' triangles, which the top level then holds)
+    SWVHit voxelHit = (SWVHit)0;
+    if ((flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) == 0) voxelHit = SWVTrace(ray.Origin, ray.Direction, ray.TMin, ray.TMax, g_SWVoxelFirstLevel);
+#else
+    const bool triRay = SW_VOXEL_HYBRID != 0 && g_SWVoxelFirstLevel < SW_VOXEL_HYBRID;
+    g_SWKSkipCells = (SW_VOXEL_HYBRID != 0 || SW_VOXEL_CELLS != 0) && !triRay;
+    const float voxelTMin = ((flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0) ? max(ray.TMin, SW_VOXEL_SHADOW_SKIP * g_SWVoxelHitSize) : ray.TMin;
+    // (SW_VOXEL_SUN_BAKED: the sun's shadow ray, a directional light's (TMax 1e27, Lighting.hlsl), from a voxel hit:
+    // occluded by the static scene where its voxel says so; otherwise only the moving instances are traced)
+    const bool bakedSun = !triRay && SW_VOXEL_SUN_BAKED && (flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0 && ray.TMax >= 1e26f && g_SWVoxelHitSize > 0.f;
+    if (bakedSun && g_SWVoxelSunVis < 128u) { g_SWHitInstance = false; payload.hitT = 1.f; return; }
+#if SW_VOXEL_OCC & 2
+    if (!triRay && (flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0 && ray.TMax >= 1e26f && g_SWVoxelHitSize > 0.f)
+    {
+        // (the neighbour the sun is through: each axis a step where it is at least half the largest)
+        const float3 ad = abs(ray.Direction);
+        const float big = max(ad.x, max(ad.y, ad.z));
+        const int3 k = int3(sign(ray.Direction)) * int3(ad >= 0.5f * big);
+        const uint idx = uint((k.x + 1) + 3 * (k.y + 1) + 9 * (k.z + 1));
+        if (idx != 13u && dot(normalize(float3(k)), g_SWVoxelHitNormal) > 0.25f && ((g_SWVoxelOcc >> (idx < 13u ? idx : idx - 1u)) & 1u) != 0u)
+        { g_SWHitInstance = false; payload.hitT = 1.f; return; }
+    }
+#endif
+    SWVHit voxelHit = (SWVHit)0;
+#if SW_VOXEL_SWEEP
+    if (g_SWSweepRay && (flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) == 0) { voxelHit = SWVSweepHit(ray.Origin, ray.Direction, ray.TMax, g_SWSweepKey, g_SWVoxelFirstLevel); g_SWSweepRay = false; }
+    else
+#endif
+    if (!bakedSun && !triRay) voxelHit = SWVTrace(ray.Origin, ray.Direction, voxelTMin, ray.TMax, g_SWVoxelFirstLevel);
+#endif
+    if (voxelHit.found && (flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0 && (flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0)
+    {
+        g_SWHitInstance = false;
+        payload.hitT = voxelHit.t;
+        return;
+    }
+    g_SWKHit = SWKTrace(ray.Origin, ray.Direction, ray.TMin, voxelHit.found ? voxelHit.t : ray.TMax, (flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0);
+    if (!g_SWKHit.found && voxelHit.found)
+    {
+        g_SWHitInstance = false;
+        payload.hitT = voxelHit.t;
+        if (flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) return;
+        payload = SWVoxelPayload(voxelHit, ray.Origin, ray.Direction);
+        g_SWVoxelHitSize = voxelHit.size;
+        {
+            const uint visWord = SWV_LOAD(SWV_HEADER_BYTES + voxelHit.level * SWV_LEVEL_BYTES + SWV_VIS_OFFSET + (voxelHit.voxel & ~3u));
+            g_SWVoxelSunVis = (visWord >> (8u * (voxelHit.voxel & 3u))) & 255u;
+            g_SWVoxelOcc = SWV_LOAD(SWV_HEADER_BYTES + voxelHit.level * SWV_LEVEL_BYTES + SWV_OCC_OFFSET + voxelHit.voxel * 4u);
+            {
+                const uint2 vw = SWV_LOAD2(SWV_HEADER_BYTES + voxelHit.level * SWV_LEVEL_BYTES + SWV_BRICK_BYTES + voxelHit.voxel * 8u);
+                const float3 vn = ((vw.y & 256u) == 0u) ? SWVOctDecode8((vw.x >> 16) & 255u, vw.y & 255u) : -ray.Direction;
+                g_SWVoxelHitNormal = (dot(vn, ray.Direction) <= 0.f) ? vn : -vn;  // (the side the ray came from)
+            }
+        }
+        return;
+    }
+#else
     g_SWKHit = SWKTrace(ray.Origin, ray.Direction, ray.TMin, ray.TMax, (flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0);
+#endif
     g_SWHitInstance = g_SWKHit.found;
+#if SW_VOXELS
+    if ((flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) == 0) g_SWVoxelHitSize = 0.f;  // (a triangle's shadow rays: from its surface)
+#endif
     if (!g_SWKHit.found) { SW_MISS(payload); return; }
     SWSetHitFull(g_SWKHit.instance, g_SWKHit.geometry, g_SWKHit.tri, g_SWKHit.t, g_SWKHit.front);
 #if !SW_DX11
@@ -979,8 +1159,75 @@ void SWVisibilityTrace(RayDesc ray, inout PackedPayload payload)
 
 // ---[ The ray generation shader ]---
 
+#ifdef SW_RAY_ORDER
+// Probe rays in coherent order (SWRayOrderTable, DDGI_D3D12.cpp): lane -> the SDK's ray index, so that a wave of 32
+// traces a compact cap of neighbouring directions. Only the order changes: each ray is still stored under its own
+// index. SW_RAY_ORDER is the ray count the tables are for; any other count keeps the SDK's order.
+static const uint g_SWRayOrderAll[SW_RAY_ORDER] = SW_RAY_ORDER_ALL;
+static const uint g_SWRayOrderFree[SW_RAY_ORDER - 32] = SW_RAY_ORDER_FREE; // the rays after the 32 fixed ones
+int SWProbeRayOrder(int lane, int numRays, bool fixedRays)
+{
+    if (numRays != SW_RAY_ORDER || lane >= SW_RAY_ORDER) return lane;
+    if (!fixedRays) return int(g_SWRayOrderAll[lane]);
+    return lane < 32 ? lane : 32 + int(g_SWRayOrderFree[lane - 32]); // (the fixed rays are a set of their own)
+}
+#endif
+
 #include SW_RGS_FILE
 
+#if SW_RAY_STATS
+// RTXGI_SW_STATS: the traversal's work this frame, summed per wave (DDGI_D3D12.cpp clears and reads it back)
+RWByteAddressBuffer SWRayStatsRW : register(u0, space3);
+#define SW_RAY_STATS_SLOTS 32u // per counter (DDGI_D3D12.cpp's SW_RAY_STATS_SLOTS)
+#endif
+
+#if SW_PERSISTENT
+// RTXGI_SW_PERSISTENT: this launch's ray counter (DDGI_D3D12.cpp zeroes a slot per launch). Persistent threads: each
+// takes its next ray from the counter until the launch's rays are gone, so a long ray holds only its own thread's
+// next work, and the GPU is not left with partial groups at the end. A plain atomic, no wave operations: legal in
+// cs_5_0. tools/cudatrace measured it as fast as a wave taking 32 rays at a time (10 to 15% of the trace, RTX 4080).
+RWByteAddressBuffer SWPersistentCounter : register(u0, space3);
+
+[numthreads(SW_GROUP_X, SW_GROUP_Y, 1)]
+void CS(uint3 id : SV_DispatchThreadID)
+{
+    const uint3 dims = SWConst.dims;
+    // (RTXGI_SW_PROBE_LIST: the slot's header, words 1 to 3: the list's offset from the slot, its probes, its mode (0
+    // none: every probe of the launch; 1 a probe's rays side by side; 2 32 probes' same ray side by side))
+    const uint3 listHeader = SWPersistentCounter.Load3(4);
+    const uint listed = listHeader.y;
+    // (words 4, 5: ddgi.ac.raysPerFrame, an entry's rays (0: all) and their stride: ray j * stride + the entry's slice)
+    const uint2 listRays = SWPersistentCounter.Load2(16);
+    g_SWSegmentPass = SWPersistentCounter.Load(24);
+    const uint perEntry = listRays.x != 0u ? listRays.x : dims.x;
+    const uint total = listHeader.z == 0u ? dims.x * dims.y * dims.z
+                     : (listHeader.z == 3u ? listed : (listHeader.z == 1u ? perEntry * listed : ((listed + 31u) / 32u) * 32u * perEntry));
+    for (;;)
+    {
+        uint ray;
+        SWPersistentCounter.InterlockedAdd(0, 1, ray);
+        if (ray >= total) return;
+        if (listHeader.z != 0u)
+        {
+            uint e, r;
+            g_SWLineMode = listHeader.z == 3u;
+            if (listHeader.z == 3u) { e = ray; r = 0u; }
+            else if (listHeader.z == 1u) { e = ray / perEntry; r = ray % perEntry; }
+            else { const uint chunk = ray / 32u; r = chunk % perEntry; e = (chunk / perEntry) * 32u + (ray % 32u); }
+            if (e >= listed) continue;
+            const uint entry = SWPersistentCounter.Load(listHeader.x + e * 4u);
+            if (listHeader.z == 3u) r = entry >> 24;  // (a line: its lattice line)
+            else if (listRays.x != 0u) r = r * listRays.y + (entry >> 24);
+            g_SWLaunch = uint3(r, entry & 0xFFFFu, (entry >> 16) & 0xFFu);
+        }
+        else
+        // The launch index of a thread-per-ray dispatch, x fastest (a probe's rays side by side, as before)
+        g_SWLaunch = uint3(ray % dims.x, (ray / dims.x) % dims.y, ray / (dims.x * dims.y));
+        g_SWDitherRay = 0; g_SWDitherHit = 0; g_SWHitInstance = false; g_SWHitCluster = 0xFFFFFFFFu;
+        SW_RAYGEN();
+    }
+}
+#else
 [numthreads(SW_GROUP_X, SW_GROUP_Y, 1)]
 void CS(uint3 id : SV_DispatchThreadID)
 {
@@ -992,6 +1239,29 @@ void CS(uint3 id : SV_DispatchThreadID)
     if (any(id >= SWConst.dims)) return;
     g_SWLaunch = id;
     SW_RAYGEN();
+#if SW_RAY_STATS
+#if SWK_STATS
+    const uint4 sums = uint4(WaveActiveSum(g_SWKStatTraces), WaveActiveSum(g_SWKStatNodes), WaveActiveSum(g_SWKStatTris), WaveActiveSum(g_SWKStatEntries));
+    const uint2 more = uint2(WaveActiveSum(g_SWKStatTop), WaveActiveCountBits(g_SWKStatTraces > 0u));
+#else
+    const uint4 sums = uint4(WaveActiveCountBits(true), 0u, 0u, 0u); // (the threads, as traces)
+    const uint2 more = uint2(0u, sums.x);
+#endif
+    // Each counter spread over SW_RAY_STATS_SLOTS words, a wave adding to one picked by its group: the waves of a
+    // launch all adding to one word hung the GPU (DXGI_ERROR_DEVICE_HUNG, the pile scenes on an RTX 4080), spread
+    // they do not. DDGI_D3D12.cpp sums the slots.
+    if (WaveIsFirstLane() && sums.x > 0u)
+    {
+        const uint slot = (id.x / 32u + id.y * 7u + id.z * 13u) & (SW_RAY_STATS_SLOTS - 1u);
+        SWRayStatsRW.InterlockedAdd((0u * SW_RAY_STATS_SLOTS + slot) * 4u, sums.x);
+        SWRayStatsRW.InterlockedAdd((1u * SW_RAY_STATS_SLOTS + slot) * 4u, sums.y);
+        SWRayStatsRW.InterlockedAdd((2u * SW_RAY_STATS_SLOTS + slot) * 4u, sums.z);
+        SWRayStatsRW.InterlockedAdd((3u * SW_RAY_STATS_SLOTS + slot) * 4u, sums.w);
+        SWRayStatsRW.InterlockedAdd((4u * SW_RAY_STATS_SLOTS + slot) * 4u, more.x);
+        SWRayStatsRW.InterlockedAdd((5u * SW_RAY_STATS_SLOTS + slot) * 4u, more.y);
+    }
+#endif
 }
+#endif // SW_PERSISTENT
 
 #endif // SW_RASTER

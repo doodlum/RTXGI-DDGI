@@ -1,4 +1,4 @@
-/*
+﻿/*
 * Software ray tracing for the D3D12 test harness.
 *
 * A TinyBVH CWBVH8 is built on the CPU over every scene triangle in world space, once at load
@@ -32,6 +32,7 @@
 
 #include <unordered_set>
 #include <unordered_map>
+#include <array>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -276,16 +277,27 @@ namespace Graphics
 
             // A binary BVH over items (reordered into leaf order), appended to nodes: its nodes' indices start at
             // nodeBase, its leaves' records at recordBase. Returns its node count.
-            UINT BuildTop(std::vector<TopItem>& items, UINT nodeBase, UINT recordBase, UINT maxNodes, std::vector<float>& nodes)
+            // The median split along the centres' longest axis, over a compact copy of the items (bounds, centre, index):
+            // the tighter tree while there are few items (d-20k's 870 instances and 2 cells: a trace of 1.56 ms
+            // against 1.73 ms for the Morton build), at a cost that grows as n log n with a rescan per level.
+            UINT BuildTopMedian(std::vector<TopItem>& items, UINT nodeBase, UINT recordBase, UINT maxNodes, std::vector<float>& nodes)
             {
-                if (items.empty()) return 0;
-                std::vector<UINT> order(items.size());
-                for (UINT i = 0; i < static_cast<UINT>(items.size()); i++) order[i] = i;
+                struct Prim { float lo[3], hi[3], c[3]; UINT index; };
+                static std::vector<Prim> prims; // (kept: the frame thread's alone)
+                prims.resize(items.size());
+                for (UINT i = 0; i < static_cast<UINT>(items.size()); i++)
+                {
+                    const TopItem& it = items[i];
+                    Prim& p = prims[i];
+                    for (int a = 0; a < 3; a++) { p.lo[a] = it.lo[a]; p.hi[a] = it.hi[a]; p.c[a] = it.c[a]; }
+                    p.index = i;
+                }
                 struct Task { UINT node, first, count; };
-                std::vector<Task> stack;
+                static std::vector<Task> stack;
+                stack.clear();
                 UINT nodeCount = 1;
                 const size_t base = nodes.size();
-                nodes.resize(base + 8);
+                nodes.resize(base + 8 * (std::min)(static_cast<size_t>(maxNodes), 2 * items.size()));
                 stack.push_back({ 0, 0, static_cast<UINT>(items.size()) });
                 while (!stack.empty())
                 {
@@ -293,7 +305,7 @@ namespace Graphics
                     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f }, clo[3] = { 1e30f, 1e30f, 1e30f }, chi[3] = { -1e30f, -1e30f, -1e30f };
                     for (UINT k = t.first; k < t.first + t.count; k++)
                     {
-                        const TopItem& it = items[order[k]];
+                        const Prim& it = prims[k];
                         for (int a = 0; a < 3; a++)
                         {
                             lo[a] = (std::min)(lo[a], it.lo[a]); hi[a] = (std::max)(hi[a], it.hi[a]);
@@ -311,21 +323,108 @@ namespace Graphics
                         int axis = 0;
                         for (int a = 1; a < 3; a++) if (chi[a] - clo[a] > chi[axis] - clo[axis]) axis = a;
                         const UINT half = t.count / 2;
-                        std::nth_element(order.begin() + t.first, order.begin() + t.first + half, order.begin() + t.first + t.count,
-                            [&](UINT x, UINT y) { return items[x].c[axis] < items[y].c[axis]; });
+                        std::nth_element(prims.begin() + t.first, prims.begin() + t.first + half, prims.begin() + t.first + t.count,
+                            [axis](const Prim& x, const Prim& y) { return x.c[axis] < y.c[axis]; });
                         const UINT left = nodeCount; nodeCount += 2;
-                        nodes.resize(base + nodeCount * 8);
                         n[3] = AsFloat(nodeBase + left); n[7] = AsFloat(0u); // interior: children left and left + 1
                         stack.push_back({ left, t.first, half });
                         stack.push_back({ left + 1, t.first + half, t.count - half });
                     }
                     memcpy(&nodes[base + t.node * 8], n, sizeof(n));
                 }
-                std::vector<TopItem> sorted(items.size());
-                for (size_t k = 0; k < order.size(); k++) sorted[k] = items[order[k]];
+                nodes.resize(base + nodeCount * 8);
+                static std::vector<TopItem> sorted; // (kept: the frame thread's alone)
+                sorted.resize(items.size());
+                for (size_t k = 0; k < prims.size(); k++) sorted[k] = items[prims[k].index];
                 items.swap(sorted);
                 return nodeCount;
             }
+
+            // Up to this many items the median split (tighter, at about 0.15 ms for 1,000), above it the Morton build
+            // (linear but for one sort: 17,600 moving instances 6.6 to 2.5 ms a frame, 65,536 34 to 10 ms)
+            static constexpr size_t SW_TOP_MEDIAN_MAX = 2048;
+
+            UINT BuildTop(std::vector<TopItem>& items, UINT nodeBase, UINT recordBase, UINT maxNodes, std::vector<float>& nodes)
+            {
+                if (items.empty()) return 0;
+                if (items.size() <= SW_TOP_MEDIAN_MAX) return BuildTopMedian(items, nodeBase, recordBase, maxNodes, nodes);
+                // Morton order, split top down where the sorted codes first differ (as Karras's LBVH), bounds bottom up:
+                // one sort of 8-byte keys and linear passes. A median split over the items rescanned every item at
+                // every level: 4.1 ms a frame for 15,000 moving instances.
+                const UINT count = static_cast<UINT>(items.size());
+                float clo[3] = { 1e30f, 1e30f, 1e30f }, chi[3] = { -1e30f, -1e30f, -1e30f };
+                for (const TopItem& it : items) for (int a = 0; a < 3; a++) { clo[a] = (std::min)(clo[a], it.c[a]); chi[a] = (std::max)(chi[a], it.c[a]); }
+                float scale[3];
+                for (int a = 0; a < 3; a++) scale[a] = (chi[a] > clo[a]) ? 1023.f / (chi[a] - clo[a]) : 0.f;
+                const auto expand = [](UINT v) { v = (v * 0x00010001u) & 0xFF0000FFu; v = (v * 0x00000101u) & 0x0F00F00Fu; v = (v * 0x00000011u) & 0xC30C30C3u; return (v * 0x00000005u) & 0x49249249u; };
+                static std::vector<uint64_t> keys; // (kept: the frame thread's alone, as the others here)
+                keys.resize(count);
+                for (UINT i = 0; i < count; i++)
+                {
+                    UINT q[3];
+                    for (int a = 0; a < 3; a++) q[a] = (std::min)(static_cast<UINT>((std::max)((items[i].c[a] - clo[a]) * scale[a], 0.f)), 1023u);
+                    keys[i] = (static_cast<uint64_t>(expand(q[0]) * 4u + expand(q[1]) * 2u + expand(q[2])) << 32) | i;
+                }
+                std::sort(keys.begin(), keys.end());
+                const auto code = [&](UINT k) { return static_cast<UINT>(keys[k] >> 32); };
+                struct Split { UINT first, count, left, depth; }; // left: the first child's index, ~0u for a leaf
+                static std::vector<Split> tree;
+                tree.clear(); tree.reserve(2 * static_cast<size_t>(count));
+                tree.push_back({ 0, count, ~0u, 0u });
+                // (children are made after their parent, so their indices are higher)
+                for (UINT t = 0; t < static_cast<UINT>(tree.size()); t++)
+                {
+                    const UINT first = tree[t].first, n = tree[t].count, depth = tree[t].depth;
+                    if (n <= 1 || tree.size() + 2 > maxNodes) continue; // one instance a leaf: its own bounds are tested before its BVH is entered
+                    UINT split = first + n / 2;
+                    const UINT a = code(first), b = code(first + n - 1);
+                    // Past depth 16, halves of the (Morton sorted, so still compact) range: the tree stays within the
+                    // traversal's stack (SWK_TOP_STACK_SIZE, 32) however the codes fall, for up to 65,536 items
+                    if (a != b && depth < 16u)
+                    {
+                        int bit = 31;
+                        while ((((a ^ b) >> bit) & 1u) == 0u) bit--;
+                        UINT lo = first + 1, hi = first + n - 1; // the first with that bit set (code(first) has it clear)
+                        while (lo < hi) { const UINT mid = (lo + hi) / 2; if ((code(mid) >> bit) & 1u) hi = mid; else lo = mid + 1; }
+                        split = lo;
+                    }
+                    tree[t].left = static_cast<UINT>(tree.size());
+                    tree.push_back({ first, split - first, ~0u, depth + 1u });
+                    tree.push_back({ split, first + n - split, ~0u, depth + 1u });
+                }
+                const UINT nodeCount = static_cast<UINT>(tree.size());
+                const size_t base = nodes.size();
+                nodes.resize(base + static_cast<size_t>(nodeCount) * 8);
+                for (UINT t = nodeCount; t-- > 0;)
+                {
+                    float* n = &nodes[base + static_cast<size_t>(t) * 8];
+                    const Split& s = tree[t];
+                    if (s.left == ~0u)
+                    {
+                        float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+                        for (UINT k = s.first; k < s.first + s.count; k++)
+                        {
+                            const TopItem& it = items[static_cast<UINT>(keys[k])];
+                            for (int a = 0; a < 3; a++) { lo[a] = (std::min)(lo[a], it.lo[a]); hi[a] = (std::max)(hi[a], it.hi[a]); }
+                        }
+                        for (int a = 0; a < 3; a++) { n[a] = lo[a]; n[4 + a] = hi[a]; }
+                        n[3] = AsFloat(recordBase + s.first); n[7] = AsFloat(s.count); // a leaf: records [first, first + count)
+                    }
+                    else
+                    {
+                        const float* l = &nodes[base + static_cast<size_t>(s.left) * 8];
+                        const float* r = l + 8;
+                        for (int a = 0; a < 3; a++) { n[a] = (std::min)(l[a], r[a]); n[4 + a] = (std::max)(l[4 + a], r[4 + a]); }
+                        n[3] = AsFloat(nodeBase + s.left); n[7] = AsFloat(0u); // interior: children left and left + 1
+                    }
+                }
+                static std::vector<TopItem> sorted; // (kept: the frame thread's alone)
+                sorted.resize(items.size());
+                for (UINT k = 0; k < count; k++) sorted[k] = items[static_cast<UINT>(keys[k])];
+                items.swap(sorted);
+                return nodeCount;
+            }
+
         }
 
         void UpdateSoftwareInstances(Globals& d3d, Resources& resources, const Scenes::Scene& scene)
@@ -347,8 +446,17 @@ namespace Graphics
             // The instances at rest, as instances: for the paths that do not trace cluster LOD's cells (which hold them
             // for its rays). Rebuilt when their set changes, so not while the cells are live: nothing reads it then.
             static uint32_t staticEpoch = 0xFFFFFFFFu;
-            const bool cellsLive = d3d.softwareClusters && resources.swClusterFlatLive;
-            if (cellsLive) { if (!g_top.statics.empty()) { g_top.statics.clear(); g_top.staticNodes.clear(); } g_top.built = false; }
+            // (the voxel clipmap: the static scene is its, not the cells'; every moving instance, resting or not, is traced
+            // as one, in the movers' tree, which is the one the cluster kernel reads)
+            // (RTXGI_SW_VOXEL_TRISHADOW=1, an experiment: the cells stay, for the shadow rays, SoftwareRayGen.hlsl)
+            static const bool voxelTriShadow = getenv("RTXGI_SW_VOXEL_TRISHADOW") && atoi(getenv("RTXGI_SW_VOXEL_TRISHADOW")) != 0;
+            // (RTXGI_SW_VOXEL_HYBRID=N: so too, for the finest N cascades' probe rays, which trace triangles)
+            static const bool voxelHybrid = getenv("RTXGI_SW_VOXEL_HYBRID") && atoi(getenv("RTXGI_SW_VOXEL_HYBRID")) > 0;
+            // (RTXGI_SW_VOXEL_CELLS=1: so too: the voxels are built from the cells, and voxel rays pass over them)
+            static const bool voxelCells = getenv("RTXGI_SW_VOXEL_CELLS") && atoi(getenv("RTXGI_SW_VOXEL_CELLS")) != 0;
+            const bool voxels = d3d.softwareVoxels && !voxelTriShadow && !voxelHybrid && !voxelCells;
+            const bool cellsLive = !voxels && d3d.softwareClusters && resources.swClusterFlatLive;
+            if (cellsLive || voxels) { if (!g_top.statics.empty()) { g_top.statics.clear(); g_top.staticNodes.clear(); } g_top.built = false; }
             else if (!g_top.built || resources.swInstStaticDirty || staticEpoch != scene.staticEpoch)
             {
                 const auto start = std::chrono::high_resolution_clock::now();
@@ -368,7 +476,7 @@ namespace Graphics
             const auto liveId = [&](UINT i) -> UINT { return cellsLive ? SWLiveCell(resources, scene, i) : 0u; };
             const auto start = std::chrono::high_resolution_clock::now();
             // Those that move: every frame
-            std::vector<TopItem> movers;
+            static std::vector<TopItem> movers; movers.clear(); // (kept: the frame thread's alone)
             const UINT staticCount = static_cast<UINT>(g_top.statics.size()), staticNodes = static_cast<UINT>(g_top.staticNodes.size() / 8);
             const auto& eyePos = scene.GetActiveCamera().data.position;
             float eye[3] = { eyePos.x, eyePos.y, eyePos.z };
@@ -398,7 +506,7 @@ namespace Graphics
                         const UINT id = liveId(i);
                         if (i < liveCount) g_top.liveWords[i] = id;
                         if (!usable(instance)) continue;
-                        if (cellsLive ? (id == 0u && SWCanInstance(resources, instance)) : instance.moving) g_top.candidates.push_back(i);
+                        if (voxels || (cellsLive ? (id == 0u && SWCanInstance(resources, instance)) : instance.moving)) g_top.candidates.push_back(i);
                     }
                 }
             }
@@ -414,7 +522,7 @@ namespace Graphics
                     // or no live cell build holds it as it is.
                     if (!SWCanInstance(resources, instance) || liveId(i) != 0u) continue;
                 }
-                else if (!instance.moving) continue;
+                else if (!instance.moving && !voxels) continue;
                 if (staticCount + movers.size() >= SW_INSTANCE_MAX) { omitted++; continue; }
                 // Too small to matter from here (its bounds' radius over its distance): left out. Lights stay.
                 const TopItem item = MakeTopItem(scene, i, g_top.meshEmissive);
@@ -426,9 +534,11 @@ namespace Graphics
             // With them, cluster LOD's cells (ClusterBVH_D3D12.cpp): what its rays trace in place of the instances
             // that stay put. World space BVHs: records with no transform. One tree over both, so that a ray meets
             // cells and moving instances front to back.
+            resources.swVoxelEye[0] = eyePos.x; resources.swVoxelEye[1] = eyePos.y; resources.swVoxelEye[2] = eyePos.z;
             const size_t moverCount = movers.size();
-            movers.resize(moverCount + resources.swClusterCells.size());
-            for (size_t k = 0; k < resources.swClusterCells.size(); k++)
+            const size_t cellCount = voxels ? 0 : resources.swClusterCells.size();
+            movers.resize(moverCount + cellCount);
+            for (size_t k = 0; k < cellCount; k++)
             {
                 const SWClusterCell& cell = resources.swClusterCells[k];
                 TopItem& it = movers[moverCount + k];
@@ -492,7 +602,7 @@ namespace Graphics
             outU[3] = liveBase;
             if (liveCount) memcpy(&outU[liveBase * 4], g_top.liveWords.data(), static_cast<size_t>(liveCount) * sizeof(UINT));
             for (UINT i = liveCount; i < ((liveCount + 3) & ~3u); i++) outU[liveBase * 4 + i] = 0u;
-            resources.swInstCount = total - static_cast<UINT>(resources.swClusterCells.size()); resources.swInstCulled = culled;
+            resources.swInstCount = total - static_cast<UINT>(cellCount); resources.swInstCulled = culled;
             resources.swInstOmitted = (std::max)(resources.swInstOmitted, omitted); // (the most since the log last took it)
             d3d.instCount = resources.swInstCount; d3d.instCulled = culled; d3d.instStaticMs = resources.swInstStaticMs;
             resources.swInstTopMs = static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count());
@@ -958,6 +1068,59 @@ namespace Graphics
             return build;
         }
 
+        // The first proxy BVH, on a worker thread: each level's triangles from its baked vertices (the alpha tested
+        // ones dropped or shrunk to their coverage), then the BVH. Reads the levels' CPU copies and mapped readbacks,
+        // which the frame thread leaves alone until this is done (swProxyState 3).
+        struct ProxyFirst { ProxyBuild build; std::string text; };
+        static std::future<ProxyFirst> g_proxyFirst;
+        static ProxyFirst BuildProxyFirst(const SoftwareProxyLevel* levels, UINT numLevels, std::vector<const ProxyVertex*> mapped, bool dither, std::vector<int> boxes, std::vector<float> sizes)
+        {
+            ProxyFirst first;
+            for (UINT level = 0; level < numLevels; level++)
+            {
+                const SoftwareProxyLevel& L = levels[level];
+                const ProxyVertex* baked = mapped[level];
+                const SoftwareProxyCPU& cpu = L.cpu;
+                ProxyLevelGeometry& g = g_proxyGeometry[level];
+                g = ProxyLevelGeometry();
+                const UINT numTris = static_cast<UINT>(cpu.indices.size() / 3);
+                double coverageSum = 0.0;
+                UINT alphaTris = 0, dropped = 0;
+                for (UINT t = 0; t < numTris && t < L.bakeTris; t++)
+                {
+                    const UINT* idx = &cpu.indices[t * 3];
+                    float s = 1.f;
+                    float c[3] = { 0.f, 0.f, 0.f };
+                    if (cpu.alpha[t])
+                    {
+                        const float coverage = (std::min)((std::max)(baked[idx[0]].coverage, 0.f), 1.f);
+                        coverageSum += coverage;
+                        alphaTris++;
+                        if (coverage < 1.f / 64.f) { dropped++; continue; }
+                        // Dithered: kept at full size, hit with its coverage as probability (SWProxyDitherAHS);
+                        // else the opaque approximation, shrunk to its coverage
+                        s = dither ? 1.f : std::sqrt(coverage);
+                        for (int k = 0; k < 3; k++) for (int a = 0; a < 3; a++) c[a] += cpu.positions[idx[k] * 3 + a] / 3.f;
+                    }
+                    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+                    for (int k = 0; k < 3; k++)
+                    {
+                        const float* p = &cpu.positions[idx[k] * 3];
+                        float q[3];
+                        for (int a = 0; a < 3; a++) { q[a] = (s == 1.f) ? p[a] : c[a] + (p[a] - c[a]) * s; lo[a] = (std::min)(lo[a], q[a]); hi[a] = (std::max)(hi[a], q[a]); }
+                        g.positions.emplace_back(q[0], q[1], q[2], 0.f);
+                    }
+                    g.tri.push_back(t);
+                    g.geometry.push_back((cpu.alpha[t] && dither) ? (cpu.geometry[t] & ~0x80000000u /* SW_GEOMETRY_OPAQUE */) : cpu.geometry[t]);
+                    g.bounds.insert(g.bounds.end(), { lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] });
+                }
+                first.text += "\n  Proxy level " + std::to_string(level) + ": " + std::to_string(g.tri.size()) + " triangles; " + std::to_string(alphaTris) + " alpha tested at "
+                    + std::to_string(alphaTris ? 100.0 * coverageSum / alphaTris : 0.0) + "% average coverage, " + std::to_string(dropped) + " dropped";
+            }
+            first.build = BuildProxyBVH(std::move(boxes), std::move(sizes), numLevels);
+            return first;
+        }
+
         // Uploads a build into a BVH set no frame in flight reads; it is live from the next frame
         static bool UploadProxyBVH(Globals& d3d, Resources& resources, ProxyBuild& build, UINT set)
         {
@@ -1026,6 +1189,7 @@ namespace Graphics
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
             log << "\n  Ray tracing proxy: " << numLevels << " levels in " << ms << " ms";
             resources.swProxyState = 0;
+            resources.swProxyBakeLevel = 0; resources.swProxyBakeTri = 0;
             return true;
         }
 
@@ -1040,21 +1204,31 @@ namespace Graphics
             d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &barrier);
         }
 
-        void BakeSoftwareProxy(Globals& d3d, Resources& resources, ID3D12PipelineState* pso)
+        void BakeSoftwareProxy(Globals& d3d, Resources& resources, ID3D12PipelineState* pso, UINT firstLevel, UINT numLevels, UINT firstTri, UINT numTris)
         {
             if (!pso) return;
-            for (UINT level = 0; level < resources.swProxyNumLevels; level++)
+            for (UINT level = firstLevel; level < resources.swProxyNumLevels && level - firstLevel < numLevels; level++)
             {
                 SoftwareProxyLevel& L = resources.swProxy[level];
                 if (!L.buffers[0]) continue;
+                const UINT levelTris = (std::max)(L.bakeTris, 1u);
+                if (firstTri >= levelTris) continue;
+                const UINT endTri = (numTris >= levelTris - firstTri) ? levelTris : firstTri + numTris;
                 ProxyVertexTransition(d3d, L.buffers[0], D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 d3d.cmdList[d3d.frameIndex]->SetComputeRootUnorderedAccessView(resources.swVoxelCacheParamIndex, L.buffers[0]->GetGPUVirtualAddress());
-                // One thread per triangle of the level; it traces the full TinyBVH
-                const UINT row = 65536;
-                DispatchSoftwareRays(d3d, resources, pso, row, DivRoundUp((std::max)(L.bakeTris, 1u), row), 1, 64, 1, SWPackNodes(resources.swNodesIndex, level));
-                // Then one colour per shared point: the accumulators cleared, the corners around each point added to
-                // its (by their angles), then the average written to every copy
-                if (resources.swProxyWeldPSO[0] && resources.swProxyWeldPSO[1] && resources.swProxyWeldPSO[2])
+                // A group of 64 threads per triangle of [firstTri, endTri) (firstTri a multiple of the row), sharing its
+                // grid of points; they trace the full TinyBVH. The constants' depth carries the first row + 1
+                // (ProxyBakeRGS.hlsl), the dispatch's is 1.
+                const UINT row = SW_PROXY_BAKE_ROW;
+                const UINT rows = DivRoundUp(endTri - firstTri, row);
+                const UINT consts[4] = { row * 64u, rows, 1u + firstTri / row, SWPackNodes(resources.swNodesIndex, level) };
+                d3d.cmdList[d3d.frameIndex]->SetComputeRoot32BitConstants(resources.swRootParamIndex, 4, consts, 0);
+                d3d.cmdList[d3d.frameIndex]->SetPipelineState(pso);
+                d3d.cmdList[d3d.frameIndex]->Dispatch(row, rows, 1);
+                // Then, once the level's last triangle is baked, one colour per shared point: the accumulators
+                // cleared, the corners around each point added to its (by their angles), then the average written to
+                // every copy
+                if (endTri == levelTris && resources.swProxyWeldPSO[0] && resources.swProxyWeldPSO[1] && resources.swProxyWeldPSO[2])
                 {
                     D3D12_RESOURCE_BARRIER uav = {};
                     uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1062,7 +1236,7 @@ namespace Graphics
                     for (int pass = 0; pass < 3; pass++)
                     {
                         d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &uav);
-                        DispatchSoftwareRays(d3d, resources, resources.swProxyWeldPSO[pass], row, DivRoundUp((std::max)(L.numVerts, 1u), row), 1, 64, 1, SWPackNodes(resources.swNodesIndex, level));
+                        DispatchSoftwareRays(d3d, resources, resources.swProxyWeldPSO[pass], 65536, DivRoundUp((std::max)(L.numVerts, 1u), 65536u), 1, 64, 1, SWPackNodes(resources.swNodesIndex, level));
                     }
                     d3d.cmdList[d3d.frameIndex]->ResourceBarrier(1, &uav);
                 }
@@ -1073,10 +1247,21 @@ namespace Graphics
         bool UpdateSoftwareProxy(Globals& d3d, Resources& resources, ID3D12PipelineState* bakePSO, std::ofstream& log)
         {
             if (resources.swProxyNumLevels == 0 || !resources.swProxy[0].buffers[0]) return false;
+            if (resources.swProxyState == 4) return false;
             if (resources.swProxyState == 0)
             {
-                // Bake the vertices, and read them back for the alpha tested triangles' coverage
-                BakeSoftwareProxy(d3d, resources, bakePSO);
+                // Bake the vertices, SW_PROXY_BAKE_CHUNK triangles a frame: a triangle's bake traces its texels against
+                // the full BVH (Sponza's level 0, 235,000 triangles, was 0.4 s in one frame on an RTX 4080; every level
+                // at once 0.6 s, a third of the 2 s GPU timeout, enough that a slower GPU or a little more work in that
+                // frame lost the device)
+                if (resources.swProxyBakeLevel < resources.swProxyNumLevels)
+                {
+                    BakeSoftwareProxy(d3d, resources, bakePSO, resources.swProxyBakeLevel, 1, resources.swProxyBakeTri, SW_PROXY_BAKE_CHUNK);
+                    resources.swProxyBakeTri += SW_PROXY_BAKE_CHUNK;
+                    if (resources.swProxyBakeTri >= (std::max)(resources.swProxy[resources.swProxyBakeLevel].bakeTris, 1u)) { resources.swProxyBakeTri = 0; resources.swProxyBakeLevel++; }
+                    if (resources.swProxyBakeLevel < resources.swProxyNumLevels) return false;
+                }
+                // Then read them back for the alpha tested triangles' coverage
                 for (UINT level = 0; level < resources.swProxyNumLevels; level++)
                 {
                     SoftwareProxyLevel& L = resources.swProxy[level];
@@ -1092,63 +1277,45 @@ namespace Graphics
             {
                 // Every frame waits for the one MAX_FRAMES_IN_FLIGHT before it: the copies are done by now
                 if (d3d.frameCounter < resources.swProxyReadbackFrame + MAX_FRAMES_IN_FLIGHT + 1) return false;
+                // Mapped here; the triangles and the first BVH on a worker thread (here and now they were a frame of
+                // 118 ms at Sponza's load). Until it is done nothing reads the levels' CPU copies or readbacks.
+                std::vector<const ProxyVertex*> mapped(resources.swProxyNumLevels, nullptr);
                 for (UINT level = 0; level < resources.swProxyNumLevels; level++)
                 {
                     SoftwareProxyLevel& L = resources.swProxy[level];
-                    const ProxyVertex* baked = nullptr;
                     D3D12_RANGE range = { 0, L.numVerts * PROXY_VERTEX_BYTES };
-                    if (FAILED(L.readback->Map(0, &range, reinterpret_cast<void**>(const_cast<ProxyVertex**>(&baked))))) return false;
-                    const SoftwareProxyCPU& cpu = L.cpu;
-                    ProxyLevelGeometry& g = g_proxyGeometry[level];
-                    g = ProxyLevelGeometry();
-                    const UINT numTris = static_cast<UINT>(cpu.indices.size() / 3);
-                    double coverageSum = 0.0;
-                    UINT alphaTris = 0, dropped = 0;
-                    for (UINT t = 0; t < numTris && t < L.bakeTris; t++)
+                    if (FAILED(L.readback->Map(0, &range, reinterpret_cast<void**>(const_cast<ProxyVertex**>(&mapped[level])))))
                     {
-                        const UINT* idx = &cpu.indices[t * 3];
-                        float s = 1.f;
-                        float c[3] = { 0.f, 0.f, 0.f };
-                        if (cpu.alpha[t])
-                        {
-                            const float coverage = (std::min)((std::max)(baked[idx[0]].coverage, 0.f), 1.f);
-                            coverageSum += coverage;
-                            alphaTris++;
-                            if (coverage < 1.f / 64.f) { dropped++; continue; }
-                            // Dithered: kept at full size, hit with its coverage as probability (SWProxyDitherAHS);
-                            // else the opaque approximation, shrunk to its coverage
-                            s = d3d.proxyAlphaDither ? 1.f : std::sqrt(coverage);
-                            for (int k = 0; k < 3; k++) for (int a = 0; a < 3; a++) c[a] += cpu.positions[idx[k] * 3 + a] / 3.f;
-                        }
-                        float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
-                        for (int k = 0; k < 3; k++)
-                        {
-                            const float* p = &cpu.positions[idx[k] * 3];
-                            float q[3];
-                            for (int a = 0; a < 3; a++) { q[a] = (s == 1.f) ? p[a] : c[a] + (p[a] - c[a]) * s; lo[a] = (std::min)(lo[a], q[a]); hi[a] = (std::max)(hi[a], q[a]); }
-                            g.positions.emplace_back(q[0], q[1], q[2], 0.f);
-                        }
-                        g.tri.push_back(t);
-                        g.geometry.push_back((cpu.alpha[t] && d3d.proxyAlphaDither) ? (cpu.geometry[t] & ~0x80000000u /* SW_GEOMETRY_OPAQUE */) : cpu.geometry[t]);
-                        g.bounds.insert(g.bounds.end(), { lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] });
+                        D3D12_RANGE none = {};
+                        for (UINT done = 0; done < level; done++) resources.swProxy[done].readback->Unmap(0, &none); // (tried again next frame)
+                        return false;
                     }
+                }
+                std::vector<float> sizes(resources.swProxyNumLevels);
+                for (UINT level = 0; level < resources.swProxyNumLevels; level++) sizes[level] = resources.swProxy[level].voxelSize;
+                g_proxyFirst = std::async(std::launch::async, BuildProxyFirst, resources.swProxy, resources.swProxyNumLevels, std::move(mapped), d3d.proxyAlphaDither, ProxyBoxes(d3d, resources), std::move(sizes));
+                resources.swProxyState = 3;
+                return false;
+            }
+            if (resources.swProxyState == 3)
+            {
+                if (g_proxyFirst.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+                ProxyFirst first = g_proxyFirst.get();
+                for (UINT level = 0; level < resources.swProxyNumLevels; level++)
+                {
+                    SoftwareProxyLevel& L = resources.swProxy[level];
                     D3D12_RANGE none = {};
                     L.readback->Unmap(0, &none);
                     SAFE_RELEASE(L.readback);
                     L.cpu = SoftwareProxyCPU();
                     for (int i = 0; i < SW_PROXY_LEVEL_SLOTS; i++) SAFE_RELEASE(L.uploads[i]); // their copies are long done
-                    log << "\n  Proxy level " << level << ": " << g.tri.size() << " triangles; " << alphaTris << " alpha tested at "
-                        << (alphaTris ? 100.0 * coverageSum / alphaTris : 0.0) << "% average coverage, " << dropped << " dropped";
                 }
-
-                // The first BVH, here and now
-                std::vector<float> sizes(resources.swProxyNumLevels);
-                for (UINT level = 0; level < resources.swProxyNumLevels; level++) sizes[level] = resources.swProxy[level].voxelSize;
-                ProxyBuild build = BuildProxyBVH(ProxyBoxes(d3d, resources), sizes, resources.swProxyNumLevels);
-                if (!UploadProxyBVH(d3d, resources, build, 0)) return false;
+                log << first.text;
+                ProxyBuild& build = first.build;
+                if (!UploadProxyBVH(d3d, resources, build, 0)) { resources.swProxyState = 4; return false; } // (failed: no proxy; the full BVH serves)
                 log << "\nRay tracing proxy CWBVH8: " << build.numTris << " triangles (";
                 for (UINT level = 0; level < resources.swProxyNumLevels; level++) log << (level ? ", " : "") << build.levelTris[level];
-                log << " by level), " << build.nodes.size() / 5 << " nodes; built in " << build.ms << " ms";
+                log << " by level), " << build.nodes.size() / 5 << " nodes; built in " << build.ms << " ms (on a worker thread)";
                 log.flush();
                 resources.swProxyState = 2;
                 return false; // the copies above are on this frame's command list
@@ -1196,12 +1363,19 @@ namespace Graphics
 
         void CleanupSoftwareRT(Resources& resources)
         {
+            SAFE_RELEASE(resources.swPersistentCounter);
+            SAFE_RELEASE(resources.swPersistentZero);
+            if (resources.swProbeListUpload) resources.swProbeListUpload->Unmap(0, nullptr);
+            SAFE_RELEASE(resources.swProbeListUpload);
+            resources.swProbeListPtr = nullptr;
             SAFE_RELEASE(resources.swNodes);
             SAFE_RELEASE(resources.swNodesUpload);
             SAFE_RELEASE(resources.swTris);
             SAFE_RELEASE(resources.swTrisUpload);
             if (g_proxyBuild.valid()) g_proxyBuild.wait();
             g_proxyBuild = std::future<ProxyBuild>();
+            if (g_proxyFirst.valid()) g_proxyFirst.wait(); // (it reads the levels released below; their readbacks unmap on release)
+            g_proxyFirst = std::future<ProxyFirst>();
             g_proxyBuiltBoxes.clear();
             for (UINT level = 0; level < SW_PROXY_MAX_LEVELS; level++)
             {
@@ -1228,6 +1402,7 @@ namespace Graphics
             resources.swProxySet = 0;
             resources.swProxyPendingSet = -1;
             resources.swProxyState = 0;
+            resources.swProxyBakeLevel = 0; resources.swProxyBakeTri = 0;
         }
 
         bool CreateSoftwareRayGenPSO(
@@ -1289,6 +1464,301 @@ namespace Graphics
             const Shaders::ShaderRTHitGroup& group = rt.hitGroups[0];
             return CreateSoftwareRayGenPSO(d3d, resources, rt.rgs, rt.rgs.filepath, rt.rgs.entryPoint,
                 group.chs.entryPoint, group.ahs.entryPoint, rt.miss.entryPoint, groupX, groupY, cs, pso, extraDefines);
+        }
+
+        // ---[ Voxel clipmap (prototype) ]---
+        // The static scene as nested voxel grids around the camera for the probe rays (shaders/include/SWVoxel.hlsl),
+        // one level per cascade (and past them, a level per halving of the voxel below an eighth of the spacing): 128
+        // voxels a side, a voxel the cascade's probe spacing / RTXGI_SW_VOXEL_DIV. A level's window follows the camera
+        // in steps of 4 voxels (a brick). A level is a ring buffer (world voxel w stored at w mod 128): when its window
+        // moves only the slabs it moved into are voxelized, from the full TinyBVH's triangles (shaders/VoxelizeRGS.hlsl),
+        // so moving costs the new slabs and the memory is the levels' whatever the world's size. (A game would cull its
+        // instances to the slabs on the CPU and voxelize only theirs.) RTXGI_SW_VOXEL_REBUILD=1 voxelizes every level
+        // whole every frame (to measure the build).
+        static const UINT SWV_N = 128, SWV_B = 32, SWV_ALLOC_LEVELS = 6;
+        static const UINT64 SWV_LEVEL_BYTES = static_cast<UINT64>(SWV_B) * SWV_B * SWV_B * (8 + 2 * 4 + 128) + static_cast<UINT64>(SWV_N) * SWV_N * SWV_N * (8 + 1 + 4 + 4); // (bricks, distances, Gaussians; voxels, sun visibility, splats, neighbours)
+        static const UINT64 SWV_HEADER = 1024; // (SWV_HEADER_BYTES)
+        static const UINT64 SWV_CELL_BYTES = static_cast<UINT64>(SW_CELL_MAX) * 64; // a level's cells' list (RTXGI_SW_VOXEL_CELLS: VoxelizeRGS.hlsl's VoxelBuildCells)
+        static const UINT64 SWV_UPLOAD = SWV_HEADER + SWV_ALLOC_LEVELS * SWV_CELL_BYTES; // a frame's part of the upload buffer: the header, the levels' cells
+        static const UINT64 SWV_CELLS_AT = SWV_HEADER + SWV_ALLOC_LEVELS * SWV_LEVEL_BYTES + static_cast<UINT64>(SWV_N) * SWV_N * SWV_N * 96; // (the cells' lists, after the accumulators)
+        static const UINT64 SWV_LIST_LEVEL_BYTES = 8192 + 3ull * (1u << 19) * 4; // (then the voxels by slice: SWVoxel.hlsl's SWV_LIST_BASE)
+        static const UINT64 SWV_BUFFER_BYTES = SWV_CELLS_AT + SWV_ALLOC_LEVELS * SWV_CELL_BYTES + SWV_ALLOC_LEVELS * SWV_LIST_LEVEL_BYTES + SWV_ALLOC_LEVELS * 256ull * 256 * 4; // (then the sun sweep's lines: VoxelizeRGS.hlsl's SWV_SUN_LINES_BASE) // (then the accumulators: SWV_ACC_BYTES)
+
+        void UpdateSoftwareVoxels(Globals& d3d, Resources& resources, const float* spacings, UINT numLevels)
+        {
+            if (!resources.swVoxelPSO[0] || !resources.swVoxelPSO[1] || numLevels == 0) return;
+            // A voxel the cascade's probe spacing / RTXGI_SW_VOXEL_DIV (default 16: a voxel is about the distance / 128,
+            // some 8 pixels at 1080p); finer than 8 a level per halving more past the cascades, the coarsest window
+            // still as wide as the coarsest cascade
+            static const int voxelDiv = getenv("RTXGI_SW_VOXEL_DIV") ? (std::max)(1, atoi(getenv("RTXGI_SW_VOXEL_DIV"))) : 16;
+            for (int d = voxelDiv; d > 8; d /= 2) numLevels++;
+            numLevels = (std::min)(numLevels, SWV_ALLOC_LEVELS);
+            // (RTXGI_SW_VOXEL_LEVELS=<n>: at most n levels, testing)
+            if (const char* e = getenv("RTXGI_SW_VOXEL_LEVELS")) numLevels = (std::min)(numLevels, static_cast<UINT>((std::max)(1, atoi(e))));
+            ID3D12GraphicsCommandList4* cmd = d3d.cmdList[d3d.frameIndex];
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            bool fresh = false;
+            if (!resources.swVoxels)
+            {
+                BufferDesc desc = { SWV_BUFFER_BYTES, 0, EHeapType::DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+                if (!CreateBuffer(d3d, desc, &resources.swVoxels)) return;
+                BufferDesc upload = { SWV_UPLOAD * MAX_FRAMES_IN_FLIGHT, 0, EHeapType::UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE };
+                if (!CreateBuffer(d3d, upload, &resources.swVoxelUpload)) return;
+                const D3D12_RANGE none = { 0, 0 };
+                if (FAILED(resources.swVoxelUpload->Map(0, &none, reinterpret_cast<void**>(&resources.swVoxelUploadPtr)))) return;
+            #ifdef GFX_NAME_OBJECTS
+                resources.swVoxels->SetName(L"Software RT Voxel Clipmap");
+            #endif
+                // Its views: the fixed register t5 (space5), and the bindless array 22 slots past the proxy's root
+                CreateRawSRV(d3d, resources, resources.swVoxels, resources.swFixedSlot + 5);
+                CreateRawSRV(d3d, resources, resources.swVoxels, resources.swProxyRootSlot + 22);
+                fresh = true;
+            }
+            static const bool rebuildAll = getenv("RTXGI_SW_VOXEL_REBUILD") && atoi(getenv("RTXGI_SW_VOXEL_REBUILD")) != 0;
+            bool dirty[SWV_ALLOC_LEVELS] = {};
+            int before[SWV_ALLOC_LEVELS][3] = {};  // a level's window before this frame's move (what is outside it is new)
+            bool anyDirty = fresh || numLevels != resources.swVoxelLevels;
+            for (UINT k = 0; k < numLevels; k++)
+            {
+                const float size = (spacings[k] > 0.f) ? spacings[k] / static_cast<float>(voxelDiv) : (k > 0 ? 2.f * resources.swVoxelSize[k - 1] : 0.25f);
+                int origin[3];
+                // The window centred on the camera, its first voxel a multiple of a brick
+                for (int a = 0; a < 3; a++) origin[a] = static_cast<int>(std::floor(resources.swVoxelEye[a] / size / 4.f + 0.5f)) * 4 - static_cast<int>(SWV_N / 2);
+                const bool whole = fresh || rebuildAll || k >= resources.swVoxelLevels || size != resources.swVoxelSize[k];
+                // (voxelized whole: a window before it far away)
+                for (int a = 0; a < 3; a++) before[k][a] = whole ? origin[a] + (1 << 24) : resources.swVoxelOrigin[k][a];
+                dirty[k] = whole
+                    || origin[0] != resources.swVoxelOrigin[k][0] || origin[1] != resources.swVoxelOrigin[k][1] || origin[2] != resources.swVoxelOrigin[k][2];
+                if (!dirty[k]) continue;
+                anyDirty = true;
+                resources.swVoxelSize[k] = size;
+                for (int a = 0; a < 3; a++) resources.swVoxelOrigin[k][a] = origin[a];
+            }
+            // RTXGI_SW_VOXEL_CELLS=1: the voxels from cluster LOD's cells (VoxelizeRGS.hlsl's VoxelBuildCells), the whole
+            // world's instances at rest at the cut's detail. When a snapshot changes them, the box around the cells that
+            // came and went is voxelized again in every level it is in (a level's changed box, header byte 416).
+            static const bool cellsMode = getenv("RTXGI_SW_VOXEL_CELLS") && atoi(getenv("RTXGI_SW_VOXEL_CELLS")) != 0;
+            const bool fromCells = cellsMode && resources.swVoxelPSO[6] != nullptr;
+            int changed[SWV_ALLOC_LEVELS][8] = {};  // per level: the changed box's first voxel, a pad, one past its last, a pad
+            bool cellsChanged = false;
+            // (the cells, kept from the snapshot that listed them: a level is voxelized from those that reach its new voxels)
+            struct CellEntry { float lo[3], hi[3]; UINT triOff, tris; float rows[12]; };
+            static std::vector<CellEntry> entries;
+            UINT cellCounts[SWV_ALLOC_LEVELS][2] = {};  // per level: the cells listed, their triangles
+            UINT8* upload = resources.swVoxelUploadPtr + SWV_UPLOAD * d3d.frameIndex;
+            if (fromCells)
+            {
+                static std::unordered_map<UINT, std::array<float, 6>> seen; // the cells voxelized: build id, bounds
+                static UINT seenEpoch = 0xFFFFFFFFu;
+                const std::vector<SWClusterCell>& cells = resources.swClusterCells;
+                // (a snapshot applied: a new list)
+                if (resources.swClusterLiveEpoch != seenEpoch || fresh)
+                {
+                    seenEpoch = resources.swClusterLiveEpoch;
+                    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+                    const auto grow = [&](const float* l, const float* h) { for (int a = 0; a < 3; a++) { lo[a] = (std::min)(lo[a], l[a]); hi[a] = (std::max)(hi[a], h[a]); } };
+                    std::unordered_map<UINT, std::array<float, 6>> now;
+                    now.reserve(cells.size());
+                    for (const SWClusterCell& cell : cells)
+                    {
+                        now[cell.id] = { cell.lo[0], cell.lo[1], cell.lo[2], cell.hi[0], cell.hi[1], cell.hi[2] };
+                        if (seen.find(cell.id) == seen.end()) grow(cell.lo, cell.hi);
+                    }
+                    for (const auto& entry : seen) if (now.find(entry.first) == now.end()) grow(entry.second.data(), entry.second.data() + 3);
+                    seen.swap(now);
+                    cellsChanged = true;
+                    // Each cell's triangles in the arena and its space to world, for the levels' lists below
+                    entries.clear();
+                    for (const SWClusterCell& cell : cells)
+                    {
+                        const UINT tris = cell.triCount / 3;
+                        if (tris == 0 || entries.size() >= SW_CELL_MAX) continue;
+                        CellEntry e;
+                        memcpy(e.lo, cell.lo, sizeof(e.lo)); memcpy(e.hi, cell.hi, sizeof(e.hi));
+                        e.triOff = cell.triOff; e.tris = tris;
+                        // The inverse of world to the cell's space (an affine 3 x 4)
+                        const float* m = cell.toCell;
+                        const float c00 = m[5] * m[10] - m[6] * m[9], c01 = m[6] * m[8] - m[4] * m[10], c02 = m[4] * m[9] - m[5] * m[8];
+                        const float det = m[0] * c00 + m[1] * c01 + m[2] * c02, r = (std::fabs(det) > 1e-30f) ? 1.f / det : 0.f;
+                        const float inv[3][3] = {
+                            { c00 * r, (m[2] * m[9] - m[1] * m[10]) * r, (m[1] * m[6] - m[2] * m[5]) * r },
+                            { c01 * r, (m[0] * m[10] - m[2] * m[8]) * r, (m[2] * m[4] - m[0] * m[6]) * r },
+                            { c02 * r, (m[1] * m[8] - m[0] * m[9]) * r, (m[0] * m[5] - m[1] * m[4]) * r } };
+                        for (int a = 0; a < 3; a++)
+                        {
+                            for (int c = 0; c < 3; c++) e.rows[a * 4 + c] = inv[a][c];
+                            e.rows[a * 4 + 3] = -(inv[a][0] * m[3] + inv[a][1] * m[7] + inv[a][2] * m[11]);
+                        }
+                        entries.push_back(e);
+                    }
+                    // Into each level the box is in: whole bricks, inside the window
+                    if (lo[0] <= hi[0])
+                        for (UINT k = 0; k < numLevels; k++)
+                        {
+                            const float size = resources.swVoxelSize[k];
+                            bool empty = false;
+                            for (int a = 0; a < 3; a++)
+                            {
+                                const int w0 = resources.swVoxelOrigin[k][a], w1 = w0 + static_cast<int>(SWV_N);
+                                int l = static_cast<int>(std::floor(lo[a] / size)) - 1, h = static_cast<int>(std::floor(hi[a] / size)) + 2;
+                                l = (std::max)(w0, l & ~3); h = (std::min)(w1, (h + 3) & ~3);
+                                changed[k][a] = l; changed[k][4 + a] = h;
+                                if (l >= h) empty = true;
+                            }
+                            if (empty) { for (int a = 0; a < 8; a++) changed[k][a] = 0; continue; }
+                            if (!dirty[k]) { dirty[k] = true; for (int a = 0; a < 3; a++) before[k][a] = resources.swVoxelOrigin[k][a]; }
+                            anyDirty = true;
+                        }
+                }
+                // Per level voxelized this frame, its list: the cells that reach its new voxels (in its window, and out of
+                // the window before its move or in its changed box), a voxel of margin round each
+                for (UINT k = 0; k < numLevels; k++)
+                {
+                    if (!dirty[k]) continue;
+                    const float size = resources.swVoxelSize[k];
+                    UINT8* list = upload + SWV_HEADER + k * SWV_CELL_BYTES;
+                    for (const CellEntry& e : entries)
+                    {
+                        bool inWindow = true, inBefore = true, inChanged = true;
+                        for (int a = 0; a < 3; a++)
+                        {
+                            const int l = static_cast<int>(std::floor(e.lo[a] / size)) - 1, h = static_cast<int>(std::floor(e.hi[a] / size)) + 1;
+                            const int w0 = resources.swVoxelOrigin[k][a], b0 = before[k][a];
+                            if (h < w0 || l >= w0 + static_cast<int>(SWV_N)) inWindow = false;
+                            if (l < b0 || h >= b0 + static_cast<int>(SWV_N)) inBefore = false;
+                            if (h < changed[k][a] || l >= changed[k][4 + a]) inChanged = false;
+                        }
+                        if (!inWindow || (inBefore && !inChanged)) continue;
+                        const UINT words[4] = { e.triOff, e.tris, cellCounts[k][1], 0u };
+                        memcpy(list + cellCounts[k][0] * 64, words, 16);
+                        memcpy(list + cellCounts[k][0] * 64 + 16, e.rows, 48);
+                        cellCounts[k][0]++;
+                        cellCounts[k][1] += e.tris;
+                    }
+                }
+            }
+            // The voxels' sun visibility (VoxelizeRGS.hlsl's VoxelInject): a rebuilt level's whole, and, round robin, an
+            // eighth of one level a frame (each level brought up to date every 8 x levels frames as the sun moves).
+            // RTXGI_SW_VOXEL_SUN=1: on (measured darker and no faster than each hit's own shadow ray, so off by default)
+            static const bool sunBaked = getenv("RTXGI_SW_VOXEL_SUN") && atoi(getenv("RTXGI_SW_VOXEL_SUN")) != 0;
+            const bool inject = sunBaked && resources.swVoxelPSO[5] != nullptr;
+            UINT injectMode[SWV_ALLOC_LEVELS];
+            const UINT refresh = resources.swVoxelInjectCursor % (8u * numLevels);
+            for (UINT k = 0; k < SWV_ALLOC_LEVELS; k++)
+                injectMode[k] = (k < numLevels && dirty[k]) ? 0xFFFFFFFFu : ((k == refresh / 8u) ? (refresh % 8u) : 0xFFFFFFFEu);
+            static const bool sunFull = getenv("RTXGI_SW_VOXEL_SUN_FULL") && atoi(getenv("RTXGI_SW_VOXEL_SUN_FULL")) != 0; // (timing: every level whole every frame)
+            if (sunFull) for (UINT k = 0; k < numLevels; k++) injectMode[k] = 0xFFFFFFFFu;
+            if (inject) resources.swVoxelInjectCursor++;
+            if (!anyDirty && !inject) return;
+            if (anyDirty) resources.swVoxelLevels = numLevels;
+
+            UINT8* header = resources.swVoxelUploadPtr + SWV_UPLOAD * d3d.frameIndex;
+            if (anyDirty)
+            {
+                // The header: per level its window's first voxel and its voxel size, then the level count
+                memset(header, 0, SWV_HEADER);
+                for (UINT k = 0; k < numLevels; k++)
+                {
+                    memcpy(header + k * 16, resources.swVoxelOrigin[k], 12);
+                    memcpy(header + k * 16 + 12, &resources.swVoxelSize[k], 4);
+                }
+                memcpy(header + 128, &numLevels, 4);
+                for (UINT k = 0; k < numLevels; k++) memcpy(header + 256 + k * 16, before[k], 12);
+            }
+            memcpy(header + 384, injectMode, sizeof(injectMode));
+            memcpy(header + 416, changed, sizeof(changed));
+
+            memcpy(header + 640, cellCounts, sizeof(cellCounts));  // (per level 8 bytes, to byte 688)
+            b.Transition.pResource = resources.swVoxels;
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            cmd->ResourceBarrier(1, &b);
+            // (the level origins, sizes and count: bytes 160 on are the resolve's, its occupied rows)
+            if (anyDirty)
+            {
+                cmd->CopyBufferRegion(resources.swVoxels, 0, resources.swVoxelUpload, SWV_UPLOAD * d3d.frameIndex, 160);
+                cmd->CopyBufferRegion(resources.swVoxels, 256, resources.swVoxelUpload, SWV_UPLOAD * d3d.frameIndex + 256, 128);
+            }
+            // (the sun visibility's parts, the changed boxes, the cells' counts; the cells' list when it changed)
+            cmd->CopyBufferRegion(resources.swVoxels, 384, resources.swVoxelUpload, SWV_UPLOAD * d3d.frameIndex + 384, 688 - 384);
+            for (UINT k = 0; k < numLevels; k++) if (cellCounts[k][0] > 0)
+                cmd->CopyBufferRegion(resources.swVoxels, SWV_CELLS_AT + k * SWV_CELL_BYTES, resources.swVoxelUpload, SWV_UPLOAD * d3d.frameIndex + SWV_HEADER + k * SWV_CELL_BYTES, static_cast<UINT64>(cellCounts[k][0]) * 64);
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            cmd->ResourceBarrier(1, &b);
+
+            // The moved levels voxelized again: a thread per triangle, then a thread per brick
+            cmd->SetComputeRootUnorderedAccessView(resources.swVoxelCacheParamIndex, resources.swVoxels->GetGPUVirtualAddress());
+            D3D12_RESOURCE_BARRIER uav = {};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.UAV.pResource = resources.swVoxels;
+            for (UINT k = 0; k < numLevels; k++)
+            {
+                if (!dirty[k]) continue;
+                if (fromCells) DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[6], (std::min)((std::max)(cellCounts[k][1], 1u), 65535u * 64u), 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                else DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[0], (std::max)(resources.swNumTriSlots, 1u), 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                cmd->ResourceBarrier(1, &uav);
+                DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[1], SWV_B * SWV_B * SWV_B, 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                // (its empty space: each brick's distance to the nearest occupied one, an axis a pass)
+                for (int pass = 2; pass < 5; pass++)
+                {
+                    if (!resources.swVoxelPSO[pass]) break;
+                    cmd->ResourceBarrier(1, &uav);
+                    DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[pass], SWV_B * SWV_B * SWV_B, 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                }
+                // (each voxel's neighbours: splat edges, occlusion; then each brick's 3D Gaussian, from the splats)
+                static const bool neighbours = (getenv("RTXGI_SW_VOXEL_EDGES") && atoi(getenv("RTXGI_SW_VOXEL_EDGES")) != 0) || (getenv("RTXGI_SW_VOXEL_OCC") && atoi(getenv("RTXGI_SW_VOXEL_OCC")) != 0);
+                static const bool brickGauss = getenv("RTXGI_SW_VOXEL_BGAUSS") && atoi(getenv("RTXGI_SW_VOXEL_BGAUSS")) != 0;
+                if (neighbours && resources.swVoxelPSO[8])
+                {
+                    cmd->ResourceBarrier(1, &uav);
+                    DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[8], SWV_B * SWV_B * SWV_B, 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                }
+                if (brickGauss && resources.swVoxelPSO[7])
+                {
+                    cmd->ResourceBarrier(1, &uav);
+                    DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[7], SWV_B * SWV_B * SWV_B, 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                }
+                // (RTXGI_SW_VOXEL_SWEEP: the level's voxels by slice per axis, the sparse sweep's: VoxelizeRGS.hlsl's VoxelList*)
+                static const bool sweepLists = getenv("RTXGI_SW_VOXEL_SWEEP") && atoi(getenv("RTXGI_SW_VOXEL_SWEEP")) != 0;
+                if (sweepLists && resources.swVoxelPSO[12])
+                {
+                    const UINT counts[4] = { 2048, SWV_B * SWV_B * SWV_B, 3, SWV_B * SWV_B * SWV_B };
+                    for (int pass = 0; pass < 4; pass++)
+                    {
+                        cmd->ResourceBarrier(1, &uav);
+                        DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[9 + pass], counts[pass], 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                    }
+                }
+                cmd->ResourceBarrier(1, &uav);
+                resources.swVoxelBuilds++;
+            }
+            // (after every build: a voxel's shadow ray goes out through the coarser levels)
+            // (RTXGI_SW_VOXEL_SUN_SWEEP=1: every level's whole each frame by line sweep instead, coarsest first: VoxelSunSweep)
+            static const bool sunSweep = getenv("RTXGI_SW_VOXEL_SUN_SWEEP") && atoi(getenv("RTXGI_SW_VOXEL_SUN_SWEEP")) != 0;
+            if (inject && sunSweep && resources.swVoxelPSO[14])
+            {
+                const UINT words = SWV_N * SWV_N * SWV_N / 4;
+                for (UINT k = numLevels; k-- > 0;)
+                {
+                    DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[13], words, 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                    cmd->ResourceBarrier(1, &uav);
+                    DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[14], 65536, 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                    cmd->ResourceBarrier(1, &uav);
+                }
+            }
+            else if (inject)
+            {
+                const UINT words = SWV_N * SWV_N * SWV_N / 4;
+                for (UINT k = 0; k < numLevels; k++)
+                {
+                    if (injectMode[k] == 0xFFFFFFFEu) continue;
+                    DispatchSoftwareRays(d3d, resources, resources.swVoxelPSO[5], injectMode[k] == 0xFFFFFFFFu ? words : words / 8, 1, 1, 64, 1, SWPackNodes(resources.swNodesIndex, k));
+                }
+                cmd->ResourceBarrier(1, &uav);
+            }
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            cmd->ResourceBarrier(1, &b);
         }
 
         void DispatchSoftwareRays(Globals& d3d, Resources& resources, ID3D12PipelineState* pso, UINT width, UINT height, UINT depth, UINT groupX, UINT groupY, UINT nodesIndex)

@@ -19,12 +19,13 @@
 * Albedo averages only the texels that pass the alpha test (cut-out texels' colour never bleeds in); coverage is the
 * share that passes, as the same hat-weighted integral.
 *
-* ClusterAttrBake: a thread per shared vertex. After the 32 byte records the CPU leaves: the vertex count; each
+* ClusterAttrBake: a group of 64 threads per shared vertex, splitting the grids. After the 32 byte records the CPU leaves: the vertex count; each
 * triangle's mesh, primitive and object space area; per vertex, the range of its corners in a list of corners
 * (triangle * 3 + k). The thread samples each of its triangles on an n x n grid of barycentric points, n chosen so
 * that the grid is as dense as the texture's texels over the triangle (alpha is tested at mip 0, as the renderer
 * tests it) up to 32 x 32, and the colour is read at the mip whose texels match the grid's spacing: every texel the
-* triangle covers counts. It writes its value into its own corners only, so no two threads write the same word.
+* triangle covers counts. Its first lane writes the value into the vertex's own corners only, so no two groups write
+* the same word.
 */
 
 #include "include/Proxy.hlsl"
@@ -47,9 +48,18 @@ uint ClusterPackCorner(float3 albedo, float coverage)
     return c.r | (c.g << 8) | (c.b << 16) | ((uint)(saturate(coverage) * 255.f + 0.5f) << 24);
 }
 
+// A group of CLUSTER_BAKE_LANES threads per vertex (the PSO's group is 64 x 1): each lane takes every
+// CLUSTER_BAKE_LANES-th grid point of each triangle, and the sums meet in groupshared memory. A thread per vertex
+// made a vertex with many large textured triangles the whole dispatch's time (an eighth of Sponza's: 80 ms).
+#define CLUSTER_BAKE_LANES 64u
+groupshared float g_ClusterBakeSums[CLUSTER_BAKE_LANES][11]; // pass colour, all colour, emissive, pass weight, all weight
+
 void ClusterAttrBake()
 {
-    const uint vertex = DispatchRaysIndex().y * DispatchRaysDimensions().x + DispatchRaysIndex().x;
+    // (the dispatch is 1 deep: its constants' depth is the first row + 1, so the vertices are baked a few rows a
+    // frame; its width is CLUSTER_BAKE_LANES threads a vertex, so a whole group has one vertex)
+    const uint lane = DispatchRaysIndex().x % CLUSTER_BAKE_LANES;
+    const uint vertex = (DispatchRaysIndex().y + DispatchRaysDimensions().z - 1u) * (DispatchRaysDimensions().x / CLUSTER_BAKE_LANES) + DispatchRaysIndex().x / CLUSTER_BAKE_LANES;
     uint bytes;
     ByteAddrBuffer[SW_PROXY_ROOT + SW_CLUSTER_SLOT + 2u].GetDimensions(bytes); // the cluster triangles' indices
     const uint numTris = bytes / 12u;
@@ -84,6 +94,7 @@ void ClusterAttrBake()
         if (!albedoTex && !emissiveTex)
         {
             // Constant over the triangle: the integral of b is a third of its area
+            if (lane != 0u) continue; // (once, not once a lane)
             const float w = area / 3.f;
             passColour += w * material.albedo; passWeight += w;
             allColour += w * material.albedo; allWeight += w;
@@ -106,10 +117,10 @@ void ClusterAttrBake()
         // Means over the grid of b, b * pass, b * colour..., times the area: the integrals over this triangle
         float3 tPass = 0.f, tAll = 0.f, tEmissive = 0.f;
         float tPassW = 0.f, tAllW = 0.f;
-        for (uint i = 0; i < n; i++)
+        for (uint g = lane; g < n * n; g += CLUSTER_BAKE_LANES) // (this lane's share of the grid)
         {
-            for (uint j = 0; j < n; j++)
             {
+                const uint i = g / n, j = g % n;
                 const float3 b = ClusterGridPoint(i, j, n);
                 const float w = b[k];
                 if (w <= 0.f) continue;
@@ -131,6 +142,18 @@ void ClusterAttrBake()
         passColour += tPass * scale; passWeight += tPassW * scale;
         allColour += tAll * scale; allWeight += tAllW * scale;
         emissive += tEmissive * scale;
+    }
+
+    // The lanes' sums to lane 0, which writes the corners
+    [unroll] for (uint a = 0; a < 3; a++) { g_ClusterBakeSums[lane][a] = passColour[a]; g_ClusterBakeSums[lane][3 + a] = allColour[a]; g_ClusterBakeSums[lane][6 + a] = emissive[a]; }
+    g_ClusterBakeSums[lane][9] = passWeight; g_ClusterBakeSums[lane][10] = allWeight;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0u) return;
+    passColour = 0.f; allColour = 0.f; emissive = 0.f; passWeight = 0.f; allWeight = 0.f;
+    [loop] for (uint l = 0; l < CLUSTER_BAKE_LANES; l++)
+    {
+        [unroll] for (uint a2 = 0; a2 < 3; a2++) { passColour[a2] += g_ClusterBakeSums[l][a2]; allColour[a2] += g_ClusterBakeSums[l][3 + a2]; emissive[a2] += g_ClusterBakeSums[l][6 + a2]; }
+        passWeight += g_ClusterBakeSums[l][9]; allWeight += g_ClusterBakeSums[l][10];
     }
 
     const float3 albedo = passWeight > 0.f ? passColour / passWeight : allColour / max(allWeight, 1e-30f);

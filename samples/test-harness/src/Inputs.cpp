@@ -171,6 +171,9 @@ void KeyHandler(GLFWwindow* window, int key, int scancode, int action, int mods)
 /**
  * Handle mouse movement inputs.
  */
+// Set when a drag actually turned or panned the camera (a click alone does not: it would restart the frame count)
+static bool g_mouseMoved = false;
+
 void MousePositionHandler(GLFWwindow* window, double x, double y)
 {
     // ImGui captured the mouse input, don't forward it
@@ -182,6 +185,8 @@ void MousePositionHandler(GLFWwindow* window, double x, double y)
     {
         // Early out, no cameras setup
         if (scenePtr->cameras.size() == 0) return;
+
+        if (inputPtr->mousePos.x != inputPtr->prevMousePos.x || inputPtr->mousePos.y != inputPtr->prevMousePos.y) g_mouseMoved = true;
 
         // Compute relative change in mouse position, multiplying by the degrees of change per pixel
         Scenes::Camera& camera = scenePtr->cameras[scenePtr->activeCamera];
@@ -214,6 +219,7 @@ void MousePositionHandler(GLFWwindow* window, double x, double y)
 
         float speedX = (float)(inputPtr->mousePos.x - inputPtr->prevMousePos.x) * speed;
         float speedY = (float)(inputPtr->mousePos.y - inputPtr->prevMousePos.y) * -speed;
+        if (speedX != 0.f || speedY != 0.f) g_mouseMoved = true;
 
         // Store current mouse position
         inputPtr->prevMousePos = inputPtr->mousePos;
@@ -316,7 +322,9 @@ namespace Inputs
         if (!Graphics::UI::CapturedMouse())
         {
             // Mouse drag
-            if (inputPtr->mouseLeftBtnDown || inputPtr->mouseRightBtnDown) movement = true;
+            // (one that moved the camera: a click alone is not movement)
+            if (g_mouseMoved) movement = true;
+            g_mouseMoved = false;
         }
 
         // Keyboard is being captured by ImGui

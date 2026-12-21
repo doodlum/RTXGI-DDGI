@@ -36,14 +36,18 @@
 #define SWK_ALPHA_MODE 1
 #endif
 
-#define SWK_STACK_SIZE       48
+#ifndef SWK_STACK_SIZE
+#define SWK_STACK_SIZE       48 // a CWBVH8's node groups; a full stack drops the push (those nodes go unvisited)
+#endif
 #ifndef SWK_STATS
 #define SWK_STATS 0 // 1: count the work of the traces since the counters were last cleared (the debug view's)
 #endif
 #if SWK_STATS
-static uint g_SWKStatNodes = 0, g_SWKStatTris = 0, g_SWKStatEntries = 0, g_SWKStatTop = 0;
+static uint g_SWKStatNodes = 0, g_SWKStatTris = 0, g_SWKStatEntries = 0, g_SWKStatTop = 0, g_SWKStatTraces = 0;
 #endif
+#ifndef SWK_TOP_STACK_SIZE
 #define SWK_TOP_STACK_SIZE   32
+#endif
 #define SWK_TRI_OPAQUE       0x80000000u
 #define SWK_TRI_MIRRORED     0x40000000u
 #define SWK_TRI_PRIMITIVE    0x3FFFFFFFu
@@ -207,6 +211,28 @@ void SWKTraceBVH(uint root, bool perTriangle, uint recordInstance, bool recordMi
     }
 }
 
+static bool g_SWKSkipCells = false;  // (the voxel clipmap's hybrid: rays that trace the static scene as voxels pass over its cells)
+
+// A top level leaf's records [first, first + count): each entered in its own space
+void SWKTopLeaf(uint first, uint count, uint4 header, float3 O, float3 D, float tmin, bool acceptFirst, inout SWKHit hit, inout bool done)
+{
+    for (uint k = first; k < first + count && !done; k++)
+    {
+        const uint base = header.z + k * 4;
+        const uint4 info = asuint(SWK_TOP4(base + 3));
+        if ((info.z & SWK_RECORD_CULLED) != 0 || info.w == 0xFFFFFFFFu) continue;
+        if (g_SWKSkipCells && (info.z & SWK_RECORD_CELL) != 0) continue;
+    #if SWK_STATS
+        g_SWKStatEntries++;
+    #endif
+        const float4 r0 = SWK_TOP4(base), r1 = SWK_TOP4(base + 1), r2 = SWK_TOP4(base + 2);
+        const float3 Oo = float3(dot(r0.xyz, O) + r0.w, dot(r1.xyz, O) + r1.w, dot(r2.xyz, O) + r2.w);
+        const float3 Do = float3(dot(r0.xyz, D), dot(r1.xyz, D), dot(r2.xyz, D));
+        SWKTraceBVH(info.w, (info.z & SWK_RECORD_CELL) != 0, info.y, (info.z & SWK_RECORD_MIRRORED) != 0, (info.z & SWK_RECORD_STALE) != 0 ? info.x : 0u, header.w, Oo, Do, tmin, acceptFirst, r0.xyz, r1.xyz, r2.xyz, hit);
+        if (acceptFirst && hit.found) done = true;
+    }
+}
+
 // The nearest hit in (tmin, tmax) along a ray, or with acceptFirst any hit (for shadow rays)
 SWKHit SWKTrace(float3 O, float3 D, float tmin, float tmax, bool acceptFirst)
 {
@@ -214,6 +240,9 @@ SWKHit SWKTrace(float3 O, float3 D, float tmin, float tmax, bool acceptFirst)
     hit.found = false; hit.front = true; hit.t = tmax; hit.bary = float2(0.f, 0.f);
     hit.tri = 0; hit.instance = 0; hit.geometry = 0; hit.normal = float3(0.f, 1.f, 0.f);
 
+#if SWK_STATS
+    g_SWKStatTraces++;
+#endif
     const uint4 header = asuint(SWK_TOP4(0));
     if (header.y == 0xFFFFFFFFu) return hit;
     const float3 rD = clamp(rcp(D), -1e27f, 1e27f);
@@ -249,21 +278,7 @@ SWKHit SWKTrace(float3 O, float3 D, float tmin, float tmax, bool acceptFirst)
             if (first1) { lo = lo1; hi = hi1; } else { lo = lo0; hi = hi0; }
         }
         if (!leaf) continue;
-        const uint first = asuint(lo.w), count = asuint(hi.w);
-        for (uint k = first; k < first + count && !done; k++)
-        {
-            const uint base = header.z + k * 4;
-            const uint4 info = asuint(SWK_TOP4(base + 3));
-            if ((info.z & SWK_RECORD_CULLED) != 0 || info.w == 0xFFFFFFFFu) continue;
-        #if SWK_STATS
-            g_SWKStatEntries++;
-        #endif
-            const float4 r0 = SWK_TOP4(base), r1 = SWK_TOP4(base + 1), r2 = SWK_TOP4(base + 2);
-            const float3 Oo = float3(dot(r0.xyz, O) + r0.w, dot(r1.xyz, O) + r1.w, dot(r2.xyz, O) + r2.w);
-            const float3 Do = float3(dot(r0.xyz, D), dot(r1.xyz, D), dot(r2.xyz, D));
-            SWKTraceBVH(info.w, (info.z & SWK_RECORD_CELL) != 0, info.y, (info.z & SWK_RECORD_MIRRORED) != 0, (info.z & SWK_RECORD_STALE) != 0 ? info.x : 0u, header.w, Oo, Do, tmin, acceptFirst, r0.xyz, r1.xyz, r2.xyz, hit);
-            if (acceptFirst && hit.found) done = true;
-        }
+        SWKTopLeaf(asuint(lo.w), asuint(hi.w), header, O, D, tmin, acceptFirst, hit, done);
     }
     return hit;
 }

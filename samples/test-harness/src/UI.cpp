@@ -10,6 +10,8 @@
 
 #include "UI.h"
 
+#include <cstdlib>
+#include <fstream>
 #include <math.h>
 #include <sstream>
 #include <stdio.h>
@@ -759,9 +761,74 @@ namespace Graphics
             }
             PopColorStyle();
 
+            // Global illumination method: DDGI or split radiance cascades, each with its own section below
+            PushColorStyle(80, 80, 110);
+            if (ImGui::CollapsingHeader("Global Illumination Method", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_CollapsingHeader))
+            {
+                if (ImGui::RadioButton("DDGI##gimethod", !config.ddgi.splitRC)) config.ddgi.splitRC = false;
+                ImGui::SameLine();
+                if (!config.ddgi.srcAvailable) ImGui::BeginDisabled();
+                static const bool srcWorld = std::getenv("RTXGI_SRC_WORLD") && std::atoi(std::getenv("RTXGI_SRC_WORLD")) != 0;
+                if (ImGui::RadioButton(srcWorld ? "World-space Radiance Cascades##gimethod" : "Split Radiance Cascades##gimethod", config.ddgi.splitRC))
+                {
+                    config.ddgi.splitRC = true;
+                    config.ddgi.enabled = true;
+                    config.app.renderMode = ERenderMode::DDGI;
+                    config.pathTrace.enabled = false;
+                }
+                if (!config.ddgi.srcAvailable) ImGui::EndDisabled();
+                ImGui::SameLine(); AddQuestionMark("DDGI: the probe volumes (the section 'RTXGI: DDGI').\nSplit Radiance Cascades: sparse probes made where the screen's pixels are, their rays split over 4 cascades and merged (the section 'Split Radiance Cascades'). Switching keeps each method's own probes; the one switched to may take a moment to settle.");
+                if (!config.ddgi.srcAvailable) ImGui::TextDisabled("Split Radiance Cascades needs the voxel config (x-vox.ini).");
+            }
+            PopColorStyle();
+
+            // Split radiance cascades options (SplitRC.hlsl)
+            if (config.ddgi.splitRC)
+            {
+                PushColorStyle(110, 75, 40);
+                static const bool srcWorldUI = std::getenv("RTXGI_SRC_WORLD") && std::atoi(std::getenv("RTXGI_SRC_WORLD")) != 0;
+                if (ImGui::CollapsingHeader(srcWorldUI ? "World-space Radiance Cascades###srcsec" : "Split Radiance Cascades###srcsec", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_CollapsingHeader))
+                {
+                    ImGui::Checkbox("Show Indirect Lighting##src", &config.ddgi.showIndirect);
+                    ImGui::SameLine(); AddQuestionMark("Only the indirect light shown.");
+                    ImGui::Checkbox("Catch-up Rays for New Probes", &config.ddgi.srcCatchUp);
+                    ImGui::SameLine(); AddQuestionMark("Pixels whose probes are newly seen (barely sampled) get 8 extra rays the next frame, up to 16k pixels a frame (RTXGI_SRC_YOUNG_MAX, RTXGI_SRC_YOUNG_RAYS); settled probes stay on the frame's budget of a ray per 4 x 4 pixels.");
+                    auto setting = [](const char* name, const char* env, const char* fallback)
+                    {
+                        const char* v = std::getenv(env);
+                        ImGui::Text("%-28s %s", name, v ? v : fallback);
+                    };
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Set at launch (RTXGI_SRC_*):");
+                    if (srcWorldUI)
+                    {
+                        setting("Cascades", "RTXGI_SRC_NC", "4");
+                        setting("Levels of detail", "RTXGI_SRC_LODS", "5");
+                        setting("Grid (x, y; z = x)", "RTXGI_SRC_WX", "16");
+                        setting("Grid y", "RTXGI_SRC_WY", "8");
+                        setting("Probe spacing (m)", "RTXGI_SRC_SPACING", "2");
+                        setting("First interval (spacings)", "RTXGI_SRC_L0", "2");
+                        setting("A bin traced every N frames", "RTXGI_SRC_WFRAC", "4");
+                        setting("History decay (frames)", "RTXGI_SRC_DECAY", "24");
+                    }
+                    else
+                    {
+                        setting("Cascades", "RTXGI_SRC_NC", "4");
+                        setting("Probe spacing (m)", "RTXGI_SRC_SPACING", "0.35");
+                        setting("First interval (spacings)", "RTXGI_SRC_L0", "0.5");
+                        setting("Ray every N x N pixels", "RTXGI_SRC_STRIDE", "4");
+                        setting("History (samples)", "RTXGI_SRC_NMAX", "32");
+                        setting("History decay (frames)", "RTXGI_SRC_DECAY", "24");
+                        setting("Leak test (planes)", "RTXGI_SRC_PLANE", "1");
+                        setting("Unsampled = unknown", "RTXGI_SRC_UNKNOWN", "1");
+                    }
+                }
+                PopColorStyle();
+            }
+
             // DDGI Options
             PushColorStyle(65, 95, 70);
-            if (ImGui::CollapsingHeader("RTXGI: DDGI", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_CollapsingHeader))
+            if (!config.ddgi.splitRC && ImGui::CollapsingHeader("RTXGI: DDGI", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_CollapsingHeader))
             {
                 ImGui::Checkbox("Enable##ddgi", &config.ddgi.enabled);
                 ImGui::SameLine(); AddQuestionMark("Toggles RTXGI dynamic diffuse global illumination (DDGI). Press '1' on the keyboard for a shortcut.");
@@ -776,6 +843,12 @@ namespace Graphics
                 {
                     if (ImGui::Checkbox("Camera Cascades", &config.ddgi.cascadesEnabled)) config.ddgi.rebuild = true;
                     ImGui::SameLine(); AddQuestionMark("On: the camera-centred DDGI cascades (ddgi.cascades.*). Off: the config file's own volumes, as in the original sample. Switching recreates the volumes, so their probes start over.");
+
+                    // The probes' rays (ddgi.ac.rayMode)
+                    static const char* rayModes[] = { "Per Probe (Fibonacci)", "Per Probe (Lattice)", "Segments (Lattice)", "Lines (Lattice)" };
+                    int rayMode = (std::max)(0, (std::min)(3, config.ddgi.acRayMode));
+                    if (ImGui::Combo("Probe Rays", &rayMode, rayModes, IM_ARRAYSIZE(rayModes))) { config.ddgi.acRayMode = rayMode; config.ddgi.rebuild = true; }
+                    ImGui::SameLine(); AddQuestionMark("How the probes' rays are traced (ddgi.ac.rayMode). Per Probe (Fibonacci): the original's spherical Fibonacci directions, each ray marched alone. Per Probe (Lattice): 256 directions along the probe grid's lines, each ray marched alone. Segments: the lattice's rays marched only to the next probe on their line, then each ray's hit found by chaining the segments ahead (shares the march between the probes on a line). Lines: a whole line of probes marched by one thread. Segments and Lines need Rays / Probe / Frame over 0 (else per probe on the lattice). Recreates the volumes.");
                 }
 
                 if (config.ddgi.enabled && !config.ddgi.volumes.empty())
@@ -795,6 +868,20 @@ namespace Graphics
                     ImGui::Checkbox("Prioritised Probe Updates (AC)", &config.ddgi.acProbeUpdates);
                     ImGui::SameLine(); AddQuestionMark("Assassin's Creed style probe selection (ddgi.ac.*): a budget of probes a frame over every volume. New probes (scrolled in, or never traced) all updated, over the budget if need be, then of the rest a share traced (the probe's hits cached) and the others lit again from their cached hits, both round robin from the biggest cascade. A probe's hysteresis follows the frames since its last update.");
                     if (config.ddgi.acProbeUpdates)
+                    {
+                        // Rays per frame (ddgi.ac.raysPerFrame): a mode of this scheduler, its budget sliders unused
+                        int rpf = static_cast<int>(config.ddgi.acRaysPerFrame);
+                        if (ImGui::SliderInt("Rays / Probe / Frame", &rpf, 0, 32)) config.ddgi.acRaysPerFrame = static_cast<uint32_t>(rpf);
+                        if (ImGui::IsItemDeactivatedAfterEdit()) config.ddgi.rebuild = true;  // (on release: a rebuild recompiles)
+                        ImGui::SameLine(); AddQuestionMark("0: prioritised updates (the budget below). Over 0: every probe every frame, this many of its fixed rays traced (a different slice each frame, all of them over rays / this frames), the probe blended when one of them changed (the threshold below). Recreates the volumes.");
+                        if (config.ddgi.acRaysPerFrame > 0)
+                        {
+                            ImGui::SliderFloat("Blend Threshold", &config.ddgi.acRpfBlendThreshold, 0.f, 0.05f, "%.3f");
+                            if (ImGui::IsItemDeactivatedAfterEdit()) config.ddgi.rebuild = true;
+                            ImGui::SameLine(); AddQuestionMark("A probe is blended when a traced ray's radiance changed by more than this (or its distance by 5% of the probe spacing). 0: blended every Blend Every frames. Recreates the volumes.");
+                        }
+                    }
+                    if (config.ddgi.acProbeUpdates && config.ddgi.acRaysPerFrame == 0)
                     {
                         int budget = static_cast<int>(config.ddgi.acProbeBudget);
                         if (ImGui::SliderInt("Probes / Frame", &budget, 64, 4096)) config.ddgi.acProbeBudget = static_cast<uint32_t>(budget);
@@ -1531,8 +1618,19 @@ namespace Graphics
             return false;
         }
 
+        // RTXGI_NO_DIALOGS (set by the test scripts): errors are appended to errors.txt in the working directory instead of
+        // shown, so a run that fails goes on to exit by its own error path rather than waiting on a dialog nobody answers
+        static bool NoDialogs(const std::string& message)
+        {
+            if (!std::getenv("RTXGI_NO_DIALOGS")) return false;
+            std::ofstream out("errors.txt", std::ios::app);
+            out << message << "\n";
+            return true;
+        }
+
         bool MessageBox(std::string message)
         {
+            if (NoDialogs(message)) return true;
         #if defined(_WIN32) || defined(WIN32)
             std::wstring wstr = std::wstring(message.begin(), message.end());
             MessageBoxW(NULL, wstr.c_str(), L"Error!", MB_OK);
@@ -1631,6 +1729,7 @@ namespace Graphics
         bool MessageRetryBox(std::string message)
         {
             bool retry = false;
+            if (NoDialogs(message)) return false; // (no retry)
 
         #if defined(_WIN32) || defined(WIN32)
             std::wstring wstr = std::wstring(message.begin(), message.end());

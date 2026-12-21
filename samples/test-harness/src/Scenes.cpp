@@ -1037,6 +1037,9 @@ namespace Scenes
      */
     bool Animate(Scene& scene, uint32_t frame)
     {
+        // (RTXGI_FREEZE_FRAME=N, testing: every frame posed as frame N, for a converged path traced reference)
+        static const char* freeze = getenv("RTXGI_FREEZE_FRAME");
+        if (freeze) frame = static_cast<uint32_t>(atoi(freeze));
         bool moved = false;
         uint32_t index = 0;
         for (MeshInstance& instance : scene.instances)

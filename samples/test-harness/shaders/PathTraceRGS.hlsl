@@ -86,7 +86,15 @@ float3 TracePath(RayDesc ray, uint seed)
         float3 diffuse = DirectDiffuseLighting(payload, GetGlobalConst(pt, rayNormalBias), GetGlobalConst(pt, rayViewBias), SceneTLAS, Lights);
 
         // Attenuate the color
+    #if PT_INDIRECT_ONLY
+        // (testing: the primary hit's own light left out, its indirect light shown as DDGI's Show Indirect does)
+        if (bounceIndex > 0)
+    #endif
         color += diffuse * throughput;
+    #if PT_INDIRECT_ONLY
+        // (and emitted light, which the path tracer otherwise leaves out, after the first hit)
+        if (bounceIndex > 0) color += payload.emissive * throughput;
+    #endif
 
         // Increment the seed
         seed += bounceIndex;

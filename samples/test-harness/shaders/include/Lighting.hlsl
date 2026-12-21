@@ -43,6 +43,9 @@ float LightVisibility(
     float viewBias,
     RaytracingAccelerationStructure bvh)
 {
+#if defined(SW_PROBE_NO_SHADOW) && SW_PROBE_NO_SHADOW
+    return 1.f; // (timing only: the shadow rays' share of the probe trace)
+#endif
     RayDesc ray;
     ray.Origin = payload.worldPosition + (payload.normal * normalBias); // TODO: not using viewBias!
     ray.Direction = normalize(lightVector);

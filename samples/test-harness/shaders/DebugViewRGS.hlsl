@@ -60,6 +60,26 @@ void DebugView()
             TraceRay(SceneTLAS, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, 0, 0, 0, shadow, shadowPayload);
             albedo = (shadowPayload.hitT < 0.f) ? float3(1.f, 0.9f, 0.5f) : float3(0.1f, 0.1f, 0.3f);
         }
+    #if SW_VOXELS
+        if (mode == 10u)
+        {
+            // A voxel hit: grey its neighbours' AO (white open), red where the sun's neighbour closes it (micro shadow)
+            if (g_SWVoxelHitSize <= 0.f) albedo = float3(0.2f, 0.4f, 0.2f);
+            else
+            {
+                const float open = 1.f - float(g_SWVoxelOcc >> 26) / 63.f;
+                const float3 sd = normalize(float3(0.f, 1.f, -0.3f)), ad = abs(sd);
+                const float big = max(ad.x, max(ad.y, ad.z));
+                const int3 k = int3(sign(sd)) * int3(ad >= 0.5f * big);
+                const uint idx = uint((k.x + 1) + 3 * (k.y + 1) + 9 * (k.z + 1));
+                const bool shut = dot(normalize(float3(k)), g_SWVoxelHitNormal) > 0.25f && ((g_SWVoxelOcc >> (idx < 13u ? idx : idx - 1u)) & 1u) != 0u;
+                albedo = shut ? float3(0.9f, 0.2f, 0.15f) * open : open.xxx;
+            }
+            color = albedo;
+            GetRWTex2D(GBUFFERA_INDEX)[pixel] = float4(color, COMPOSITE_FLAG_IGNORE_PIXEL);
+            return;
+        }
+    #endif
         const float facing = abs(dot(normalize(payload.normal), normalize(ray.Direction)));
         color = albedo * (0.3f + 0.7f * facing);
     }

@@ -67,6 +67,7 @@ namespace Graphics
                 resources.shaders.rgs.exportName = L"PathTraceRGS";
                 Shaders::AddDefine(resources.shaders.rgs, L"RTXGI_BINDLESS_TYPE", std::to_wstring(RTXGI_BINDLESS_TYPE));
                 Shaders::AddDefine(resources.shaders.rgs, L"GFX_NVAPI", std::to_wstring(GFX_NVAPI));
+                if (getenv("RTXGI_PT_INDIRECT")) Shaders::AddDefine(resources.shaders.rgs, L"PT_INDIRECT_ONLY", L"1");
                 CHECK(Shaders::Compile(d3d.shaderCompiler, resources.shaders.rgs), "compile path tracing ray generation shader!\n", log);
 
                 // Load and compile the miss shader

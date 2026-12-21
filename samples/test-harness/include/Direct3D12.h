@@ -72,7 +72,7 @@ namespace Graphics
         static const UINT SW_CELL_MAX = 32768;              // cluster LOD cells the top level holds
         static const UINT SW_LIVE_MAX = 4 * SW_INSTANCE_MAX; // scene instances with a live word
         static const UINT SW_INSTANCE_TOP_BYTES = 16 * (1 + 2 * (SW_INSTANCE_TOP_NODES + 2 * SW_CELL_MAX) + 4 * (SW_INSTANCE_MAX + SW_CELL_MAX) + SW_LIVE_MAX / 4);
-        struct SWClusterCell { float lo[3], hi[3]; float toCell[12]; UINT root; UINT id; uint64_t key; bool stale; }; // a cluster LOD cell: its world bounds, its BVH's root node in the arena
+        struct SWClusterCell { float lo[3], hi[3]; float toCell[12]; UINT root; UINT id; uint64_t key; bool stale; UINT triOff = 0, triCount = 0; }; // a cluster LOD cell: its world bounds, its BVH's root node in the arena, its triangles there (float4s: 3 a triangle; the voxel clipmap's RTXGI_SW_VOXEL_CELLS build reads them)
 
         struct SWDynamicDraw { UINT instance; UINT geometry; UINT indexCount; }; // a moving primitive, rasterized
 
@@ -195,6 +195,7 @@ namespace Graphics
             bool                         softwareRT = false;   // trace rays with the TinyBVH compute path instead of DXR
             bool                         softwareProxy = true;      // software probe rays trace the simplified proxy (SoftwareRT_D3D12.cpp)
             bool                         softwareClusters = true;   // software probe rays trace the cluster LOD cut (ClusterBVH_D3D12.cpp)
+            bool                         softwareVoxels = false;    // prototype: the static scene as a voxel clipmap for probe rays (SoftwareRT_D3D12.cpp, UpdateSoftwareVoxels)
             float                        clusterError = 4.0f;        // its error threshold, over the camera distance
             uint32_t                     clusterTriangles = 128;     // triangles a cluster (at load)
             bool                         clusterMergePrimitives = true; // a DAG a mesh across its primitives (at load)
@@ -211,6 +212,7 @@ namespace Graphics
             UINT                         instCount = 0, instCulled = 0; // software RT: instances in the top level, and those culled this frame
             float                        instTopMs = 0.f, instStaticMs = 0.f; // CPU ms: the top level's per frame update, its static build
             bool                         clusterInstanceLod = true;  // moving instances trace a cluster LOD BLAS picked by distance
+            bool                         swRayOrder = false;         // software probe rays traced in coherent caps of 32 directions (RTXGI_SW_RAY_ORDER)
             bool                         proxyRebake = false;        // rebake the proxy's vertex albedo every frame
             float                        proxyError = 0.05f;         // proxy build settings, from the config (used at load)
             float                        proxyRatio = 0.f;
@@ -362,8 +364,43 @@ namespace Graphics
             UINT                                   swClusterAttrTris = 0;
             UINT                                   swClusterAttrVerts = 0;      // the shared vertices the bake runs over (a thread each)
             bool                                   swClusterAttrBaked = false;
+            UINT                                   swClusterAttrRow = 0;       // its next row of vertices (a row a frame)
             UINT                                   swClusterLeaves = 0;         // the live cut's clusters
+            // RTXGI_SW_STATS=1: the probe trace's work per frame (SW_RAY_STATS in SoftwareRayGen.hlsl): traces, nodes,
+            // triangles, cell entries, top level nodes; cleared before the trace, read back two frames later
+            bool                                   swRayStats = false;
+            ID3D12Resource*                        swRayStatsBuffer = nullptr;
+            ID3D12Resource*                        swRayStatsZero = nullptr;
+            bool                                   swPersistent = false;        // cluster LOD probe rays by persistent threads (SoftwareRayGen.hlsl; RTXGI_SW_PERSISTENT=0: off)
+            ID3D12Resource*                        swPersistentCounter = nullptr; // its ray counters, 256 bytes a (volume, repeat) slot
+            ID3D12Resource*                        swPersistentZero = nullptr;
+            ID3D12Resource*                        swProbeListUpload = nullptr;  // RTXGI_SW_PROBE_LIST: the counters with each volume's scheduled probes, a slot a frame
+            UINT8*                                 swProbeListPtr = nullptr;
+            ID3D12Resource*                        swRayStatsReadback[MAX_FRAMES_IN_FLIGHT] = {};
+            uint64_t                               swRayStatsWindow[6] = {};    // summed over the log window: the 5 counters and the frames
+            uint64_t                               swRayStatsRays = 0;          // probe rays traced, over the window
             ID3D12PipelineState*                   swProxyWeldPSO[3] = {};      // the bake's shared point passes (owned by DDGI)
+            // Voxel clipmap (prototype, UpdateSoftwareVoxels): one buffer (shaders/include/SWVoxel.hlsl), its header written
+            // from an upload slice per frame in flight; a level per cascade, rebuilt when its window moves
+            ID3D12Resource*                        swVoxels = nullptr;
+            ID3D12Resource*                        swSweepHits = nullptr;      // the sparse line sweep's hits: per (volume, ray, probe) a key (ProbeTraceRGS.hlsl)
+            ID3D12Resource*                        swC0 = nullptr;             // RTXGI_SW_C0_TEST: cascade 0 by sweep vs march (ProbeTraceRGS.hlsl's C0*)
+            ID3D12Resource*                        swSrc = nullptr;            // RTXGI_SRC: split radiance cascades (SplitRC.hlsl)
+            ID3D12Resource*                        swSrcArgs = nullptr;        // its indirect dispatches' sizes (SrcArgs, copied)
+            ID3D12CommandSignature*                swSrcDispatchSig = nullptr;
+            ID3D12Resource*                        swSrcReadback[MAX_FRAMES_IN_FLIGHT] = {};
+            uint64_t                               swSrcWindow[8] = {};        // its counts summed over the log window (failed inserts, live probes per cascade; frames at [7])
+            ID3D12Resource*                        swC0Readback[MAX_FRAMES_IN_FLIGHT] = {};
+            uint64_t                               swC0Window[20] = {};         // (agreement bins summed, then the frames)
+            ID3D12Resource*                        swVoxelUpload = nullptr;
+            UINT8*                                 swVoxelUploadPtr = nullptr;
+            int                                    swVoxelOrigin[8][3] = {};
+            float                                  swVoxelSize[8] = {};
+            UINT                                   swVoxelLevels = 0;
+            UINT                                   swVoxelBuilds = 0;            // level builds since the log last took it
+            UINT                                   swVoxelInjectCursor = 0;      // the sun visibility's round robin (a level's eighth a frame)
+            float                                  swVoxelEye[3] = {};           // the camera, for the windows
+            ID3D12PipelineState*                   swVoxelPSO[15] = {};           // (7: VoxelBrickGauss, 8: VoxelNeighbours) build, resolve, distances x, y, z, sun visibility, build from the cells (owned by DDGI)
             // Cluster LOD's cells (ClusterBVH_D3D12.cpp): an arena of (nodes, triangles) their BVHs are copied into
             ID3D12Resource*                        swClusterArena[2] = {};
             std::vector<SWClusterCell>             swClusterCells;                  // the live cells, for the top level (UpdateSoftwareInstances)
@@ -381,6 +418,7 @@ namespace Graphics
             // moves, was streamed out, or rests somewhere new) is skipped in them by the rays, at once.
             std::vector<UINT>                      swClusterInstLive;
             UINT                                   swClusterWinDeferred = 0;
+            double                                 swPhaseMs[3] = {};         // this frame's UpdateClusterCells: statics, snapshot launch and apply, stale check (RTXGI_LOG_SLOW)
             double                                 swFrameCpuMaxMs = 0.0, swFrameCpuSumMs = 0.0; // the frame thread's time in UpdateClusterCells + UpdateSoftwareInstances, since the log's last line
             UINT                                   swFrameCpuCount = 0;
             UINT                                   swClusterWinFailed = 0;          // cell builds that found no room (arena or SW_CELL_MAX): retried
@@ -388,13 +426,16 @@ namespace Graphics
             UINT                                   swLiveOmitted = 0;               // references past SW_LIVE_MAX: in no cell, not traced
             UINT                                   swInstOmitted = 0;               // moving or waiting instances past SW_INSTANCE_MAX, or references past SW_LIVE_MAX: not traced
             bool                                   swWorldChanged = false;          // set by the application: the world is another one from this frame (as a teleport, whatever the camera did)
-            bool                                   swClusterJumped = false;         // the camera jumped (a teleport): the cells were waited for; the probes are to be cleared
+            bool                                   swClusterJumped = false;         // a teleport's cut is up: the cascades snap to the camera and the probes are cleared
+            bool                                   swClusterJumpPending = false;    // the camera jumped and its cut is not up yet: the cascades stay where they were
             float                                  swClusterEye[3] = { 0.f, 0.f, 0.f }; // the point the cells' cut and culls were last started for
             UINT                                   swClusterWinSnapshots = 0, swClusterWinCells = 0, swClusterDropped = 0;
             double                                 swClusterWinMaxMs = 0.0, swClusterWinApplyMaxMs = 0.0;
             UINT64                                 swClusterWinBytes = 0;
             double                                 swClusterSelectMs = 0.0;         // of which selecting the cut
-            UINT                                   swProxyState = 0;          // 0: to bake, 1: reading back, 2: ready
+            UINT                                   swProxyState = 0;          // 0: to bake, 1: reading back, 3: first BVH on a worker, 2: ready, 4: failed
+            UINT                                   swProxyBakeLevel = 0;      // while baking (state 0): the level being baked
+            UINT                                   swProxyBakeTri = 0;        // and its next triangle (SW_PROXY_BAKE_CHUNK a frame)
             UINT                                   swProxyReadbackFrame = 0;
 
             // The static scene's bounds
@@ -450,6 +491,7 @@ namespace Graphics
             return (!instance.moving && resources.swClusterInstLive[2 * i + 1] == instance.version) ? id : 0u;
         }
         bool UpdateClusterSingleBVH(Globals& d3d, Resources& resources, const float cameraPosition[3], float errorThreshold, std::ofstream& log); // true: one is live
+        void ReportDeviceRemoved(Globals& d3d); // RTXGI_D3D12_DEBUG: DRED's account of a device removal, to d3d12-debug.txt
         void CleanupClusterBVH(Resources& resources);
         bool CreateSoftwareRayGenPSO(Globals& d3d, Resources& resources, const Shaders::ShaderRTPipeline& rt, UINT groupX, UINT groupY, Shaders::ShaderProgram& cs, ID3D12PipelineState** pso,
             const std::vector<std::pair<std::wstring, std::wstring>>& extraDefines = {});
@@ -458,7 +500,10 @@ namespace Graphics
             UINT groupX, UINT groupY, Shaders::ShaderProgram& cs, ID3D12PipelineState** pso,
             const std::vector<std::pair<std::wstring, std::wstring>>& extraDefines = {});
         void DispatchSoftwareRays(Globals& d3d, Resources& resources, ID3D12PipelineState* pso, UINT width, UINT height, UINT depth, UINT groupX, UINT groupY, UINT nodesIndex = 0xFFFFFFFFu);
-        void BakeSoftwareProxy(Globals& d3d, Resources& resources, ID3D12PipelineState* pso);
+        void BakeSoftwareProxy(Globals& d3d, Resources& resources, ID3D12PipelineState* pso, UINT firstLevel = 0, UINT numLevels = 0xFFFFFFFFu, UINT firstTri = 0, UINT numTris = 0xFFFFFFFFu);
+        void UpdateSoftwareVoxels(Globals& d3d, Resources& resources, const float* spacings, UINT numLevels); // the voxel clipmap: windows, header, levels rebuilt
+        static const UINT SW_PROXY_BAKE_ROW = 16384;       // the proxy bake's triangles per dispatch row
+        static const UINT SW_PROXY_BAKE_CHUNK = 16384;     // and per frame while loading (a multiple of the row)
         bool UpdateSoftwareProxy(Globals& d3d, Resources& resources, ID3D12PipelineState* bakePSO, std::ofstream& log);
         // SWConst.nodesIndex with a proxy level and the BVH set B in its high bits (SoftwareRayGen.hlsl); 'clear' is unused
         inline UINT SWPackNodes(UINT nodesIndex, UINT level, bool clear = false, bool setB = false) { return nodesIndex | (level << 24) | (setB ? 0x40000000u : 0u) | (clear ? 0x80000000u : 0u); }
